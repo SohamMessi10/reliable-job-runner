@@ -16,11 +16,11 @@ site (CSRF), grants no CORS, and caps request bodies.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -61,17 +61,16 @@ def job_json(job: Job) -> dict:
     }
 
 
-def get_store(request: Request) -> Iterator[JobStore]:
-    """One connection per request: SQLite connections can't be shared across worker threads."""
-    store = JobStore.open(request.app.state.db_path)
-    try:
-        yield store
-    finally:
-        store.close()
+def open_store(request: Request) -> JobStore:
+    """Open this request's connection. Use it in a `with` block inside the endpoint.
 
-
-# Module level, so FastAPI can resolve it under `from __future__ import annotations`.
-Store = Annotated[JobStore, Depends(get_store)]
+    The connection is opened, used, and closed inside the endpoint body, which runs on one
+    thread. An earlier version opened it in a FastAPI dependency and closed it in the
+    dependency's teardown, but FastAPI can run setup and teardown on different worker
+    threads, and SQLite refuses to close a connection from a thread that didn't create it.
+    About one request in 20–40 then failed with a 500 (tests/test_api_server.py).
+    """
+    return JobStore.open(request.app.state.db_path)
 
 
 def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_ms,
@@ -106,16 +105,17 @@ def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_m
         return JSONResponse({"detail": f"job file problem: {exc}"}, status_code=500)
 
     @app.post("/jobs", status_code=201)
-    def submit(body: SubmitJob, response: Response, store: Store,
+    def submit(body: SubmitJob, request: Request, response: Response,
                idempotency_key: Annotated[str | None, Header(max_length=MAX_KEY_LENGTH)] = None) -> dict:
         if body.kind not in known_kinds:
             raise HTTPException(422, f"unknown job kind {body.kind!r}; known kinds: {', '.join(known_kinds)}")
         if idempotency_key is not None and not idempotency_key.strip():
             raise HTTPException(422, "Idempotency-Key must not be blank")
         try:
-            job, created = store.submit(body.kind, body.payload, clock(),
-                                        policy=RetryPolicy(max_attempts=body.max_attempts),
-                                        idempotency_key=idempotency_key)
+            with open_store(request) as store:
+                job, created = store.submit(body.kind, body.payload, clock(),
+                                            policy=RetryPolicy(max_attempts=body.max_attempts),
+                                            idempotency_key=idempotency_key)
         except IdempotencyConflict as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
@@ -127,19 +127,22 @@ def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_m
         return job_json(job)
 
     @app.get("/jobs/{job_id}")
-    def get_job(job_id: int, store: Store) -> dict:
+    def get_job(job_id: int, request: Request) -> dict:
         try:
-            return job_json(store.get(job_id))
+            with open_store(request) as store:
+                return job_json(store.get(job_id))
         except JobNotFound:
             raise HTTPException(404, f"there is no job {job_id}") from None
 
     @app.get("/jobs")
-    def list_jobs(store: Store, state: State | None = None,
+    def list_jobs(request: Request, state: State | None = None,
                   limit: Annotated[int, Query(ge=1, le=500)] = 100) -> list[dict]:
-        return [job_json(j) for j in store.list(state, limit)]
+        with open_store(request) as store:
+            return [job_json(j) for j in store.list(state, limit)]
 
     @app.get("/stats")
-    def stats(store: Store) -> dict[str, int]:
-        return store.counts()
+    def stats(request: Request) -> dict[str, int]:
+        with open_store(request) as store:
+            return store.counts()
 
     return app
