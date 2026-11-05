@@ -12,8 +12,24 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
 
+[project.scripts]
+jobrunner = "jobrunner.cli:main"
+
 [project.optional-dependencies]
-dev = ["pytest>=9.1,<10", "hypothesis>=6.170,<7"]
+# The queue and worker use only the standard library; the HTTP API is optional.
+# Versions were each released at least two weeks before they were pinned.
+api = [
+    "fastapi==0.142.2",
+    "starlette>=1.7,<1.8",
+    "pydantic>=2.13.5,<2.14",
+    "uvicorn==0.54.0",
+]
+dev = [
+    "reliable-job-runner[api]",
+    "pytest>=9.1,<10",
+    "hypothesis>=6.170,<7",
+    "httpx2==2.13.1",  # Starlette's test client; plain httpx is deprecated there
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,4 +1,4 @@
-"""Demo job handlers.
+"""Demo job handlers: summarize_csv (a real, idempotent task) and sleep (for demos).
 
 summarize_csv reads a CSV file and writes a JSON summary next to it. It is
 idempotent: the same input always produces the same output, written with an
@@ -12,6 +12,7 @@ import csv
 import json
 import os
 import tempfile
+import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -96,4 +97,21 @@ def _write_atomically(path: Path, text: str) -> None:
         raise
 
 
-HANDLERS = {"summarize_csv": summarize_csv}
+def sleep(payload: Any, ctx: JobContext) -> dict:
+    """Payload: {"seconds": 2}. Waits, sending a heartbeat every second. For demos and tests."""
+    if not isinstance(payload, dict) or set(payload) != {"seconds"}:
+        raise Permanent('payload must be {"seconds": <number from 0 to 3600>}')
+    seconds = payload["seconds"]
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= 3600:
+        raise Permanent("seconds must be a number from 0 to 3600")
+    remaining = float(seconds)
+    while remaining > 0:
+        step = min(1.0, remaining)
+        time.sleep(step)
+        remaining -= step
+        if remaining > 0:
+            ctx.heartbeat()
+    return {"slept": seconds}
+
+
+HANDLERS = {"summarize_csv": summarize_csv, "sleep": sleep}

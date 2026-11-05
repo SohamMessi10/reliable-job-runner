@@ -55,6 +55,16 @@
   first assumed backoff after recovery started at lease expiry; it starts at recovery, and the
   tests now say so.
 
+### Milestone 4: HTTP API and command line
+- `api.py`: `POST /jobs` (Idempotency-Key header; 201, 200 replay, 409, 411, 413, 422),
+  `GET /jobs/{id}`, `GET /jobs`, `GET /stats`; unknown kinds refused; strict bodies; local-only
+  protections. Checked against a real server with curl for every response code.
+- `cli.py`: `jobrunner init / submit / status / worker / serve`. The worker stops cleanly on
+  SIGINT and SIGTERM, tested by signalling a real worker process mid-job.
+- New demo handler `sleep` (heartbeats every second), for demos and the signal test.
+- 11 deliberate bugs caught (replay status, conflict status, unknown kinds, size limit, CSRF,
+  Host check, extra fields, type coercion, signal handling, listen address).
+
 ## Commands verified
 
 | Where | Python | Command | Result |
@@ -63,11 +73,13 @@
 | GitHub Actions | 3.11–3.14, macOS 3.13 | `tests` workflow on `8a79625` | was still running when checked |
 | Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest`, dev and ci profiles | 77 passed (milestone 2) |
 | Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest`, dev and ci profiles | 103 passed (milestone 3) |
+| Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest -W error::DeprecationWarning`, dev and ci profiles | 140 passed (milestone 4) |
+| Claude's Linux workspace | 3.13 | live `jobrunner serve` plus curl, every response code | as documented |
 
 ## Next
 
-- Milestone 4: HTTP API for submitting jobs and checking status, plus `jobrunner` commands to
-  start a worker and the API.
+- Milestone 5: failure demonstrations (crash, stale worker, retries, duplicate submission) with
+  measured behavior.
 
 ## Concepts to review
 - At-least-once vs exactly-once delivery, and why idempotency matters.
@@ -82,3 +94,5 @@
 - Retryable vs permanent failures, and why unexpected errors are retried but bounded.
 - Heartbeats; why a late result must be discarded.
 - Graceful shutdown; dependency injection of clock and sleep.
+- HTTP status codes for idempotency (201, 200 replay, 409); why unknown kinds are rejected.
+- Unix signals (SIGINT, SIGTERM) and clean shutdown.

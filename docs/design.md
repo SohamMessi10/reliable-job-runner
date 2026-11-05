@@ -159,6 +159,27 @@ with an atomic rename, so running it twice produces an identical file. Bad input
 not UTF-8, malformed CSV, missing output folder, output path equal to the input) is
 `Permanent`, so it isn't retried pointlessly.
 
+## HTTP API and command line
+
+| Request | Responses |
+|---|---|
+| `POST /jobs` `{"kind", "payload", "max_attempts"}`, optional `Idempotency-Key` header | `201` created, with `Location`; `200` with `Idempotent-Replayed: true` when the same key and request were seen before; `409` when the key was used for a different request; `413` body over 64 KiB; `411` no Content-Length; `422` invalid body or unknown kind |
+| `GET /jobs/{id}` | the job, or `404` |
+| `GET /jobs?state=&limit=` | recent jobs, optionally by state |
+| `GET /stats` | how many jobs are in each state |
+
+Unknown kinds are refused at submission: a misspelled kind would otherwise wait in the queue
+forever, because no worker has a handler for it. Request bodies are strict (unknown fields are
+errors). Like SplitLedger's web app, the API listens only on 127.0.0.1, rejects Host headers
+other than localhost (DNS rebinding), refuses cross-site requests (CSRF), and grants no CORS.
+
+Commands: `jobrunner init`, `submit` (with `--key`), `status`, `worker`, and `serve`. The worker
+handles Ctrl+C and SIGTERM by finishing the current job, recording it, and exiting without
+starting another. A second signal exits at once, and the job is then recovered by lease expiry.
+
+The queue and worker use only the standard library; FastAPI and uvicorn are an optional `[api]`
+extra, pinned to releases at least two weeks old.
+
 ## Invariants (what the tests must prove)
 
 - A job only moves along the arrows in the lifecycle above; anything else is rejected.
