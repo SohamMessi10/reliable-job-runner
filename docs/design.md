@@ -198,16 +198,17 @@ outcomes, so these claims stay true.
 allows one writer at a time. For jobs that do almost nothing, the queue's own writes are the
 whole cost, so extra workers only wait on the lock and throughput falls. For jobs that spend
 time waiting, as most background work does (network calls, external APIs), workers overlap and
-throughput scales close to linearly. Measured on Claude's 2-CPU Linux workspace (Python 3.13,
+throughput scales close to linearly. Three runs on Claude's 2-CPU Linux workspace (Python 3.13,
 SQLite 3.45), including worker startup:
 
 | Workload | 1 worker | 2 workers | 4 workers |
 |---|---:|---:|---:|
-| 400 no-op jobs | 914 jobs/s | 530 jobs/s | 437 jobs/s |
-| 120 jobs that wait 50 ms | 19 jobs/s | 37 jobs/s | 69 jobs/s |
+| 400 no-op jobs | 833–914 jobs/s | 530–797 jobs/s | 437–803 jobs/s |
+| 120 jobs that wait 50 ms | 19 jobs/s | 37 jobs/s | 69–71 jobs/s |
 
-Numbers vary between runs and machines; the shape (no-op throughput falling, waiting-job
-throughput rising) is what the tests check.
+No-op results vary a lot between runs, because the workers spend their time contending for one
+lock; the waiting-job results are steady. The shape (no gain from more workers for no-op jobs, close
+to linear for waiting jobs) is what the tests check.
 
 ## Invariants (what the tests must prove)
 
@@ -231,3 +232,5 @@ throughput rising) is what the tests check.
 4. Idempotent submission and an HTTP API.
 5. Crash and failure demonstrations, measured behavior.
 6. README, architecture notes, and limitations.
+
+All six are complete; see `PROGRESS.md`.

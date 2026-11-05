@@ -79,10 +79,38 @@
   reads the worker's millisecond log); the API demo used a fixed port (now a free one).
 - Mutation-checked: no fencing, no lease recovery, key reuse allowed, and no backoff each fail a
   demo test. Demo tests passed 5 of 5 runs, and 6 of 6 under load.
-- **Open:** two intermittent failures not reproduced. The duplicate-submission demo once got an
+- **Open (resolved in milestone 6, see below):** two intermittent failures not reproduced. The duplicate-submission demo once got an
   empty error body (13 later runs fine; the demo now reports odd responses instead of
   crashing), and one test failed once under the CI profile, test unknown (about 30 targeted runs
   fine, including under CPU load). If either recurs in GitHub Actions, the log will name it.
+
+### Milestone 6: README and final review
+- README for a first-time reader: the problem, why at-least-once, a real CLI session, a real
+  failure-demo run, architecture and lifecycle diagrams, design decisions, the API, security,
+  testing, measured throughput (ranges across three runs), and limitations.
+- A test replays the README's CLI session and compares output, and fails if the README goes stale.
+- The design doc's throughput table now shows ranges across three runs instead of one run's
+  numbers, since no-op results vary a lot between runs.
+- Review fix: the CLI read the worker's private `_stop`; it now uses a public `stopping` property.
+- **Bug found while verifying on a clean checkout:** an API test failed intermittently.
+  - Root cause, from the server log: each request's connection was opened by a FastAPI generator
+    dependency and closed in its cleanup step. FastAPI runs both in its thread pool and may use
+    different threads, and SQLite raised `ProgrammingError: SQLite objects created in a thread can
+    only be used in that same thread` on close, so the request failed with a 500.
+  - The test client didn't reproduce it (600 requests, all fine); 8 concurrent clients against a
+    real server did, in about one request in 20–40.
+  - Fix: `open_store(request)` in a `with` block inside each endpoint, so open, use and close
+    happen on one thread.
+  - Regression test `tests/test_api_server.py` (real server, 8 clients × 160 requests, exact
+    status counts): failed or hung 3 of 3 runs on the old code, passed 8 of 8 on the fixed code.
+    The original reproduction script gave 80 of 80 correct after the fix.
+  - This very likely explains milestone 5's two unexplained failures (the demo's empty error body
+    came from the real API server). Not proven, since neither was captured with a log.
+  - SplitLedger had the same pattern; confirmed and fixed there too.
+
+**Project status: MVP complete.** Every invariant in the design is tested; real-process demos
+show crash recovery, fencing, retries, and idempotent submission; CI, README, and limitations
+are in place.
 
 ## Commands verified
 
@@ -96,10 +124,13 @@
 | Claude's Linux workspace | 3.13 | live `jobrunner serve` plus curl, every response code | as documented |
 | Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest` | 145 passed (milestone 5) |
 | Claude's Linux workspace | 3.13 | `python examples/failure_demos.py` | numbers in docs/design.md |
+| Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest`, dev and ci profiles | 147 passed (milestone 6) |
 
 ## Next
 
-- Milestone 6: README for a first-time reader, limitations, resume bullets, interview prep.
+- Optional: priorities, cancellation, scheduled jobs, or a PostgreSQL backend with `SKIP LOCKED`
+  for several machines.
+- Check GitHub Actions after pushing milestone 6.
 
 ## Concepts to review
 - At-least-once vs exactly-once delivery, and why idempotency matters.
@@ -107,6 +138,8 @@
 - Exponential backoff with full jitter.
 - Injecting time and randomness to make tests deterministic.
 - Stateful property-based testing (Hypothesis `RuleBasedStateMachine`).
+- Why FastAPI dependency cleanup can run on another thread, and why a test client can hide
+  concurrency bugs that a real server reveals.
 - Race conditions: why read-then-write needs one transaction; `BEGIN IMMEDIATE`; WAL mode.
 - Optimistic checks (`WHERE ... AND state = ?`) as a backstop.
 - Idempotency keys, and why reusing one for a different request is an error.

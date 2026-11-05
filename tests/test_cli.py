@@ -108,3 +108,25 @@ def test_signal_finishes_the_current_job_then_exits(db, sig):
     with JobStore.open(db) as store:
         assert store.get(1).state is State.SUCCEEDED  # finished and recorded despite the signal
         assert store.get(2).state is State.QUEUED  # never started
+
+
+def test_readme_session_matches_real_output(tmp_path, capsys, monkeypatch):
+    # Replays the README's quick-start session and compares what the commands print.
+    import re
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    session = re.search(r"```console\n(.*?)```", readme, re.S).group(1)
+    monkeypatch.chdir(tmp_path)
+    Path("sales.csv").write_text("id,city,amount\n1,Boston,19.99\n2,Austin,5.01\n3,Denver,-2.00\n", encoding="utf-8")
+
+    expected, actual = [], []
+    for block in session.split("$ ")[1:]:
+        command, *shown = block.rstrip("\n").split("\n")
+        argv = __import__("shlex").split(command)[1:]
+        assert main(argv) == 0, command
+        printed = capsys.readouterr()
+        # Log lines go to stderr with timestamps; the README shows them without, so compare stdout only.
+        expected += [line for line in shown if not line.startswith(("INFO ", "WARNING ", "worker worker-1 running"))]
+        actual += printed.out.splitlines()
+    assert actual == expected

@@ -133,7 +133,7 @@ def _worker(args: argparse.Namespace) -> int:
                         poll_interval_ms=args.poll_ms, policy=policy)
 
         def request_stop(signum, frame):
-            if worker._stop.is_set():
+            if worker.stopping:
                 raise KeyboardInterrupt  # second signal: stop now
             logging.info("received %s; finishing the current job, then stopping", signal.Signals(signum).name)
             worker.stop()

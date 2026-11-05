@@ -97,6 +97,11 @@ class Worker:
         self.rand = rand
         self._stop = threading.Event()
 
+    @property
+    def stopping(self) -> bool:
+        """True once stop() has been called."""
+        return self._stop.is_set()
+
     def stop(self) -> None:
         """Ask the loop to stop after the job it's running, if any. Safe to call from a signal handler."""
         self._stop.set()
