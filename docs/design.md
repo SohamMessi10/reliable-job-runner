@@ -180,6 +180,35 @@ starting another. A second signal exits at once, and the job is then recovered b
 The queue and worker use only the standard library; FastAPI and uvicorn are an optional `[api]`
 extra, pinned to releases at least two weeks old.
 
+## Failure demonstrations and measurements
+
+`python examples/failure_demos.py` breaks the runner on purpose, with real processes and real
+time, and prints what happens. `tests/test_demos.py` runs the same scenarios and checks their
+outcomes, so these claims stay true.
+
+| Scenario | What it shows |
+|---|---|
+| `kill -9` a worker mid-job | The job stays `running` with no one recording anything. Another worker recovers it within one lease of the kill (the lease runs from the last heartbeat), reruns it, and it succeeds on attempt 2. |
+| A worker freezes past its lease | Another worker recovers the job and starts attempt 2. When the frozen worker wakes up and reports, it's refused with "stale token 1 for job 1: attempt 2 owns it now". |
+| A flaky job, and one that always fails | The first succeeds on attempt 3; the second stops after 3 attempts with its last error. Gaps between attempts stay under the backoff ceilings, plus up to one poll interval. |
+| The same POST sent twice, then the key reused | `201`, then `200` with `Idempotent-Replayed: true` for the same job, then `409`. One job exists. |
+| Throughput with 1, 2, and 4 workers | See below. |
+
+**What throughput shows.** Each job is two write transactions (claim and complete), and SQLite
+allows one writer at a time. For jobs that do almost nothing, the queue's own writes are the
+whole cost, so extra workers only wait on the lock and throughput falls. For jobs that spend
+time waiting, as most background work does (network calls, external APIs), workers overlap and
+throughput scales close to linearly. Measured on Claude's 2-CPU Linux workspace (Python 3.13,
+SQLite 3.45), including worker startup:
+
+| Workload | 1 worker | 2 workers | 4 workers |
+|---|---:|---:|---:|
+| 400 no-op jobs | 914 jobs/s | 530 jobs/s | 437 jobs/s |
+| 120 jobs that wait 50 ms | 19 jobs/s | 37 jobs/s | 69 jobs/s |
+
+Numbers vary between runs and machines; the shape (no-op throughput falling, waiting-job
+throughput rising) is what the tests check.
+
 ## Invariants (what the tests must prove)
 
 - A job only moves along the arrows in the lifecycle above; anything else is rejected.

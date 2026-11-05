@@ -52,6 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--lease-ms", type=int, default=30_000)
     worker.add_argument("--poll-ms", type=int, default=1_000)
     worker.add_argument("--max-jobs", type=int, help="stop after this many jobs")
+    worker.add_argument("--base-delay-ms", type=int, default=RetryPolicy().base_delay_ms,
+                        help="first retry waits up to this long; doubles each attempt")
+    worker.add_argument("--max-delay-ms", type=int, default=RetryPolicy().max_delay_ms,
+                        help="longest wait between retries")
 
     serve = commands.add_parser("serve", help="run the HTTP API")
     serve.add_argument("path")
@@ -120,7 +124,13 @@ def _status(args: argparse.Namespace) -> int:
 def _worker(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
     with JobStore.open(args.path) as store:
-        worker = Worker(store, HANDLERS, worker_id=args.id, lease_ms=args.lease_ms, poll_interval_ms=args.poll_ms)
+        try:
+            policy = RetryPolicy(base_delay_ms=args.base_delay_ms, max_delay_ms=args.max_delay_ms)
+        except ValueError as exc:
+            print(f"jobrunner: error: {exc}", file=sys.stderr)
+            return 2
+        worker = Worker(store, HANDLERS, worker_id=args.id, lease_ms=args.lease_ms,
+                        poll_interval_ms=args.poll_ms, policy=policy)
 
         def request_stop(signum, frame):
             if worker._stop.is_set():

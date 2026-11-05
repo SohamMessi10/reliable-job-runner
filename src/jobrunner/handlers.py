@@ -1,4 +1,4 @@
-"""Demo job handlers: summarize_csv (a real, idempotent task) and sleep (for demos).
+"""Demo job handlers: summarize_csv (a real, idempotent task), plus sleep and flaky for demos.
 
 summarize_csv reads a CSV file and writes a JSON summary next to it. It is
 idempotent: the same input always produces the same output, written with an
@@ -17,7 +17,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from jobrunner.worker import JobContext, Permanent
+from jobrunner.worker import JobContext, Permanent, Retryable
 
 HEARTBEAT_EVERY_ROWS = 50_000
 
@@ -114,4 +114,19 @@ def sleep(payload: Any, ctx: JobContext) -> dict:
     return {"slept": seconds}
 
 
-HANDLERS = {"summarize_csv": summarize_csv, "sleep": sleep}
+def flaky(payload: Any, ctx: JobContext) -> dict:
+    """Payload: {"fail_attempts": 2}. Fails (retryably) on the first N attempts, then succeeds.
+
+    Decided by the attempt number, not by hidden state, so a demo of retries is repeatable.
+    """
+    if not isinstance(payload, dict) or set(payload) != {"fail_attempts"}:
+        raise Permanent('payload must be {"fail_attempts": <whole number>}')
+    fail_attempts = payload["fail_attempts"]
+    if isinstance(fail_attempts, bool) or not isinstance(fail_attempts, int) or fail_attempts < 0:
+        raise Permanent("fail_attempts must be a whole number of at least 0")
+    if ctx.attempt <= fail_attempts:
+        raise Retryable(f"simulated outage on attempt {ctx.attempt}")
+    return {"succeeded_on_attempt": ctx.attempt}
+
+
+HANDLERS = {"summarize_csv": summarize_csv, "sleep": sleep, "flaky": flaky}

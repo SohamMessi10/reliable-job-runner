@@ -65,6 +65,25 @@
 - 11 deliberate bugs caught (replay status, conflict status, unknown kinds, size limit, CSRF,
   Host check, extra fields, type coercion, signal handling, listen address).
 
+### Milestone 5: Failure demonstrations and measurements
+- `examples/failure_demos.py` (scenarios: kill, stale, retries, duplicate, throughput) runs real
+  worker processes and a real API server; `tests/test_demos.py` checks each scenario's outcome.
+- New demo handler `flaky` (fails retryably on the first N attempts); worker command gains
+  `--base-delay-ms` and `--max-delay-ms`.
+- Results: recovery within one lease of a `kill -9`; a stale worker refused while the new
+  attempt runs; retries within their backoff ceilings; a duplicate POST gives one job (201,
+  200 replay, 409). Throughput: no-op jobs get slower with more workers (one SQLite writer at a
+  time); 50 ms jobs scale from 19 to 69 jobs/s with 4 workers.
+- Fixed while building: the stale-worker demo first showed the less interesting case (job
+  already finished); the retry timing first read the database and missed fast attempts (now it
+  reads the worker's millisecond log); the API demo used a fixed port (now a free one).
+- Mutation-checked: no fencing, no lease recovery, key reuse allowed, and no backoff each fail a
+  demo test. Demo tests passed 5 of 5 runs, and 6 of 6 under load.
+- **Open:** two intermittent failures not reproduced. The duplicate-submission demo once got an
+  empty error body (13 later runs fine; the demo now reports odd responses instead of
+  crashing), and one test failed once under the CI profile, test unknown (about 30 targeted runs
+  fine, including under CPU load). If either recurs in GitHub Actions, the log will name it.
+
 ## Commands verified
 
 | Where | Python | Command | Result |
@@ -75,11 +94,12 @@
 | Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest`, dev and ci profiles | 103 passed (milestone 3) |
 | Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest -W error::DeprecationWarning`, dev and ci profiles | 140 passed (milestone 4) |
 | Claude's Linux workspace | 3.13 | live `jobrunner serve` plus curl, every response code | as documented |
+| Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest` | 145 passed (milestone 5) |
+| Claude's Linux workspace | 3.13 | `python examples/failure_demos.py` | numbers in docs/design.md |
 
 ## Next
 
-- Milestone 5: failure demonstrations (crash, stale worker, retries, duplicate submission) with
-  measured behavior.
+- Milestone 6: README for a first-time reader, limitations, resume bullets, interview prep.
 
 ## Concepts to review
 - At-least-once vs exactly-once delivery, and why idempotency matters.
@@ -96,3 +116,5 @@
 - Graceful shutdown; dependency injection of clock and sleep.
 - HTTP status codes for idempotency (201, 200 replay, 409); why unknown kinds are rejected.
 - Unix signals (SIGINT, SIGTERM) and clean shutdown.
+- Why SQLite's single writer limits no-op throughput, and why waiting jobs still scale.
+- Measuring honestly: state the machine, include what the number covers, check the shape in tests.
