@@ -26,7 +26,7 @@ that simulate every one of them.
 - A harmless demo job: summarizing a local CSV file.
 
 Out of scope for the MVP: multiple machines, priorities, cancellation, scheduling at a set time,
-and a dashboard.
+and a dashboard. (Priorities, cancellation and scheduling came later: see below.)
 
 ## Delivery guarantee: at least once, not exactly once
 
@@ -54,7 +54,7 @@ ways:
                                                              └──────────────────────► failed
 ```
 
-`succeeded` and `failed` are terminal: nothing moves a job out of them.
+`succeeded`, `failed` and `cancelled` are terminal: nothing moves a job out of them.
 
 | State | Meaning |
 |---|---|
@@ -62,6 +62,7 @@ ways:
 | `running` | Claimed by a worker that holds a lease until `lease_expires_at`. |
 | `succeeded` | Finished; `result` holds the output. Terminal. |
 | `failed` | Gave up; `last_error` says why. Terminal. |
+| `cancelled` | Somebody called it off. Terminal. |
 
 ## Leases and fencing
 
@@ -109,7 +110,45 @@ the result back, all inside one `BEGIN IMMEDIATE` transaction:
 - **Partial indexes** cover only queued jobs (for finding the next runnable one) and only
   running jobs (for finding expired leases), so those queries stay fast as finished jobs pile up.
 
-The oldest runnable job is claimed first (`ORDER BY run_after, job_id`).
+The oldest runnable job is claimed first, after priorities (`ORDER BY run_after - priority * 60000,
+job_id`).
+
+## Scheduling, priorities, and cancelling
+
+**Scheduling** reuses `run_after`, which already held a retry back until its backoff was over. A time in
+the past counts as now, so a job can't claim to have waited for years and jump the queue.
+
+**Priorities** are a head start, not a separate queue. Three designs were considered:
+
+| Design | Problem |
+|---|---|
+| Strict order (highest priority first) | A steady stream of urgent jobs starves the rest forever |
+| Priority that grows while a job waits | The order changes with time, so it can't be indexed, and every claim sorts the queue |
+| Each point counts as a fixed extra wait | None of these: the order is fixed when the job is queued, and the wait is bounded |
+
+The third is the same as the second when every job ages at the same rate, but needs only one number.
+A test runs a full queue for ten simulated minutes and checks that the ordinary job runs exactly when
+its head start is used up; another checks that SQLite's query plan has no sorting step.
+
+A scheduled job that isn't due yet stays in the same index, so a claim may step over some of them.
+
+**Cancelling** a queued job ends it. For a running job it sets `cancel_requested`:
+
+| What happens next | The job ends as |
+|---|---|
+| The handler calls `ctx.heartbeat()`, which raises `Cancelled` | `cancelled` |
+| The attempt fails and would have been retried | `cancelled` |
+| The worker dies and its lease expires, with attempts left | `cancelled` |
+| The attempt fails for good (permanent, or the last attempt) | `failed` |
+| The handler finishes without noticing | `succeeded` |
+
+Only the worker that holds the current token can report that it stopped, like every other outcome.
+
+**Files from version 1** need a column and a state that their CHECK constraints don't allow. SQLite
+can't change a constraint in place, so `jobrunner upgrade` copies the rows into a new table inside one
+transaction. It is a command, not something `open` does on its own, because an older worker may still
+be running on the file. Tests check that every row survives, that the result has the same schema as a
+new file, and that a failed upgrade leaves the file byte for byte as it was.
 
 ### Idempotent submission
 
@@ -165,6 +204,7 @@ not UTF-8, malformed CSV, missing output folder, output path equal to the input)
 |---|---|
 | `POST /jobs` `{"kind", "payload", "max_attempts"}`, optional `Idempotency-Key` header | `201` created, with `Location`; `200` with `Idempotent-Replayed: true` when the same key and request were seen before; `409` when the key was used for a different request; `413` body over 64 KiB; `411` no Content-Length; `422` invalid body or unknown kind |
 | `GET /jobs/{id}` | the job, or `404` |
+| `POST /jobs/{id}/cancel` | `200` cancelled; `202` its worker was asked to stop; `409` already finished; `404` |
 | `GET /jobs?state=&limit=` | recent jobs, optionally by state |
 | `GET /stats` | how many jobs are in each state |
 
@@ -192,6 +232,7 @@ outcomes, so these claims stay true.
 | A worker freezes past its lease | Another worker recovers the job and starts attempt 2. When the frozen worker wakes up and reports, it's refused with "stale token 1 for job 1: attempt 2 owns it now". |
 | A flaky job, and one that always fails | The first succeeds on attempt 3; the second stops after 3 attempts with its last error. Gaps between attempts stay under the backoff ceilings, plus up to one poll interval. |
 | The same POST sent twice, then the key reused | `201`, then `200` with `Idempotent-Replayed: true` for the same job, then `409`. One job exists. |
+| A 30-second job cancelled from another process | It stops within a heartbeat (1 s), and the same worker runs the next job. |
 | Throughput with 1, 2, and 4 workers | See below. |
 
 **What throughput shows.** Each job is two write transactions (claim and complete), and SQLite
@@ -213,7 +254,8 @@ to linear for waiting jobs) is what the tests check.
 ## Invariants (what the tests must prove)
 
 - A job only moves along the arrows in the lifecycle above; anything else is rejected.
-- `succeeded` and `failed` never change again.
+- `succeeded`, `failed` and `cancelled` never change again.
+- Once a cancel is accepted, the job never goes back to the queue.
 - `attempts` never exceeds `max_attempts`, and every claim increases it by exactly one.
 - A `queued` job always has an attempt left. Otherwise it could never run and never fail:
   it would wait forever. (Found when a deliberately broken retry limit got past the first
