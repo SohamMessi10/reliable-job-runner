@@ -28,12 +28,24 @@ from pathlib import Path
 from typing import Any
 
 from jobrunner import jobs
-from jobrunner.jobs import Job, RetryPolicy, State, TransitionError
+from jobrunner.jobs import (
+    MAX_PRIORITY,
+    MIN_PRIORITY,
+    PRIORITY_HEAD_START_MS,
+    Job,
+    RetryPolicy,
+    State,
+    TransitionError,
+)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 LOCK_WAIT_SECONDS = 5.0
 
-_SCHEMA = """
+# The same order as Job.rank. The index below is on this exact expression, so SQLite reads
+# queued jobs in the right order instead of sorting them.
+_RANK = f"run_after - priority * {PRIORITY_HEAD_START_MS}"
+
+_SCHEMA = f"""
 CREATE TABLE jobs (
     job_id           INTEGER PRIMARY KEY,
     kind             TEXT NOT NULL CHECK (length(kind) > 0 AND kind = trim(kind)),
@@ -49,6 +61,7 @@ CREATE TABLE jobs (
     idempotency_key  TEXT UNIQUE CHECK (idempotency_key IS NULL OR length(trim(idempotency_key)) > 0),
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
+    priority         INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN {MIN_PRIORITY} AND {MAX_PRIORITY}),
     CHECK (attempts <= max_attempts),
     -- Only a running job holds a lease, and it has started at least one attempt.
     CHECK ((state = 'running') = (lease_owner IS NOT NULL)),
@@ -61,7 +74,7 @@ CREATE TABLE jobs (
 ) STRICT;
 
 -- Finding the next runnable job only has to look at queued rows.
-CREATE INDEX jobs_runnable ON jobs (run_after, job_id) WHERE state = 'queued';
+CREATE INDEX jobs_runnable ON jobs ({_RANK}, job_id) WHERE state = 'queued';
 -- Finding expired leases only has to look at running rows.
 CREATE INDEX jobs_leases ON jobs (lease_expires_at) WHERE state = 'running';
 """
@@ -134,13 +147,14 @@ class JobStore:
     # --- submitting -----------------------------------------------------------
 
     def submit(self, kind: str, payload: Any, now: int, *, policy: RetryPolicy = RetryPolicy(),
-               idempotency_key: str | None = None, run_at: int | None = None) -> tuple[Job, bool]:
+               idempotency_key: str | None = None, run_at: int | None = None,
+               priority: int = 0) -> tuple[Job, bool]:
         """Add a job, to run now or from `run_at` on. Returns (job, created).
 
         With an idempotency key that was used before for the same kind and payload, the
         existing job is returned and created is False, so retrying a submission is safe.
         Reusing a key for a different request raises IdempotencyConflict. The existing job
-        keeps its own schedule: "in ten minutes" asked twice is two different times.
+        keeps its own schedule and priority: "in ten minutes" asked twice is two different times.
         """
         payload_text = _to_json(payload, "payload")
         with self._transaction() as conn:
@@ -155,12 +169,12 @@ class JobStore:
                         )
                     return existing, False
             job_id = conn.execute("SELECT coalesce(max(job_id), 0) + 1 FROM jobs").fetchone()[0]
-            job = jobs.submit(job_id, kind, payload, now, policy, idempotency_key, run_at)
+            job = jobs.submit(job_id, kind, payload, now, policy, idempotency_key, run_at, priority)
             conn.execute(
                 "INSERT INTO jobs (job_id, kind, payload, state, attempts, max_attempts, run_after, "
-                "idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "idempotency_key, created_at, updated_at, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (job.job_id, job.kind, payload_text, job.state.value, job.attempts, job.max_attempts,
-                 job.run_after, job.idempotency_key, now, now),
+                 job.run_after, job.idempotency_key, now, now, job.priority),
             )
         return job, True
 
@@ -187,13 +201,17 @@ class JobStore:
     # --- the lifecycle, one transaction per step ----------------------------------
 
     def claim_next(self, worker: str, now: int, lease_ms: int, kinds: tuple[str, ...] | None = None) -> Job | None:
-        """Claim the job that has been runnable longest, or return None if none is runnable."""
+        """Claim the next job, or return None if none is runnable.
+
+        The job that has been runnable longest goes first, after giving each priority point a
+        head start of PRIORITY_HEAD_START_MS.
+        """
         query = "SELECT * FROM jobs WHERE state = 'queued' AND run_after <= ?"
         params: list[Any] = [now]
         if kinds:
             query += f" AND kind IN ({', '.join('?' * len(kinds))})"
             params.extend(kinds)
-        query += " ORDER BY run_after, job_id LIMIT 1"
+        query += f" ORDER BY {_RANK}, job_id LIMIT 1"
         with self._transaction() as conn:
             row = conn.execute(query, params).fetchone()
             if row is None:
@@ -273,7 +291,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         attempts=row["attempts"], max_attempts=row["max_attempts"], run_after=row["run_after"],
         lease_owner=row["lease_owner"], lease_expires_at=row["lease_expires_at"],
         result=None if row["result"] is None else json.loads(row["result"]),
-        last_error=row["last_error"], idempotency_key=row["idempotency_key"],
+        last_error=row["last_error"], idempotency_key=row["idempotency_key"], priority=row["priority"],
     )
 
 

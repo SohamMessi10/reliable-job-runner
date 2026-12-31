@@ -15,7 +15,7 @@ from jobrunner import (
     fail,
     submit,
 )
-from jobrunner.jobs import MAX_TIME_MS
+from jobrunner.jobs import MAX_TIME_MS, PRIORITY_HEAD_START_MS
 
 POLICY = RetryPolicy(max_attempts=3, base_delay_ms=1_000, max_delay_ms=10_000)
 HALF = lambda: 0.5  # deterministic "random" for backoff  # noqa: E731
@@ -137,6 +137,22 @@ def test_a_time_in_the_past_means_now():
 def test_impossible_schedules_are_refused(bad):
     with pytest.raises(ValueError):
         submit(1, "k", None, 0, POLICY, run_at=bad)
+
+
+# --- priority -------------------------------------------------------------------------
+
+
+def test_each_priority_point_is_worth_one_minute_of_waiting():
+    waiting = submit(1, "k", None, 0, POLICY)
+    urgent = submit(2, "k", None, 3 * PRIORITY_HEAD_START_MS, POLICY, priority=3)
+    assert urgent.rank == waiting.rank  # it has caught up exactly...
+    assert submit(3, "k", None, 3 * PRIORITY_HEAD_START_MS + 1, POLICY, priority=3).rank > waiting.rank
+
+
+@pytest.mark.parametrize("bad", [-11, 11, 1.0, True, "high"])
+def test_priorities_outside_the_range_are_refused(bad):
+    with pytest.raises(ValueError, match="priority must be"):
+        submit(1, "k", None, 0, POLICY, priority=bad)
 
 
 # --- leases and fencing -------------------------------------------------------------

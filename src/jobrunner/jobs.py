@@ -23,6 +23,10 @@ from enum import Enum
 from typing import Any, Callable
 
 MAX_ERROR_LENGTH = 2_000
+MIN_PRIORITY, MAX_PRIORITY = -10, 10
+# Each priority point counts as this much extra time spent waiting. So an urgent job goes first,
+# but a job that has already waited long enough can't be overtaken forever.
+PRIORITY_HEAD_START_MS = 60_000
 MAX_TIME_MS = 253_402_300_799_999  # the end of the year 9999
 
 
@@ -89,15 +93,21 @@ class Job:
     result: Any = None
     last_error: str | None = None
     idempotency_key: str | None = None
+    priority: int = 0
 
     @property
     def token(self) -> int:
         """The fencing token of the current attempt."""
         return self.attempts
 
+    @property
+    def rank(self) -> int:
+        """Among jobs that can run now, the lowest rank goes first."""
+        return self.run_after - self.priority * PRIORITY_HEAD_START_MS
+
 
 def submit(job_id: int, kind: str, payload: Any, now: int, policy: RetryPolicy = RetryPolicy(),
-           idempotency_key: str | None = None, run_at: int | None = None) -> Job:
+           idempotency_key: str | None = None, run_at: int | None = None, priority: int = 0) -> Job:
     """A new job, ready to run immediately, or from `run_at` on. A time in the past means now."""
     if not isinstance(kind, str) or not kind.strip() or kind != kind.strip():
         raise ValueError(f"job kind must be non-empty text without surrounding spaces, got {kind!r}")
@@ -108,8 +118,11 @@ def submit(job_id: int, kind: str, payload: Any, now: int, policy: RetryPolicy =
         _check_time(run_at)
         if run_at > MAX_TIME_MS:
             raise ValueError(f"run_at is after the year 9999: {run_at}")
+    if isinstance(priority, bool) or not isinstance(priority, int) or not MIN_PRIORITY <= priority <= MAX_PRIORITY:
+        raise ValueError(f"priority must be a whole number from {MIN_PRIORITY} to {MAX_PRIORITY}, got {priority!r}")
     return Job(job_id, kind, payload, State.QUEUED, attempts=0, max_attempts=policy.max_attempts,
-               run_after=now if run_at is None else max(now, run_at), idempotency_key=idempotency_key)
+               run_after=now if run_at is None else max(now, run_at), idempotency_key=idempotency_key,
+               priority=priority)
 
 
 def claim(job: Job, worker: str, now: int, lease_ms: int) -> Job:
@@ -165,6 +178,7 @@ def expire_lease(job: Job, now: int, policy: RetryPolicy = RetryPolicy(),
 
 def check_invariants(job: Job) -> None:
     """Raise AssertionError if a job is in a state the lifecycle can't produce."""
+    assert MIN_PRIORITY <= job.priority <= MAX_PRIORITY, f"priority {job.priority} out of range"
     assert 0 <= job.attempts <= job.max_attempts, f"attempts {job.attempts} outside 0..{job.max_attempts}"
     running = job.state is State.RUNNING
     assert (job.lease_owner is not None) == running, "only a running job has a lease owner"

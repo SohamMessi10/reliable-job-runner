@@ -19,6 +19,7 @@ from jobrunner import (
     TransitionError,
     check_invariants,
 )
+from jobrunner import store as store_module
 
 LEASE = 30_000
 HALF = lambda: 0.5  # noqa: E731
@@ -150,6 +151,38 @@ def test_resubmitting_with_a_key_keeps_the_original_schedule(store):
     assert not created and again.run_after == 5_000
 
 
+def test_urgent_jobs_go_first(store):
+    for priority in (0, -1, 5):
+        store.submit("k", priority, now=0, priority=priority)
+    assert [store.claim_next("w", 0, LEASE).payload for _ in range(3)] == [5, 0, -1]
+
+
+def test_a_steady_stream_of_urgent_jobs_cannot_starve_an_ordinary_one(store):
+    # One worker, one job a second, and a new top-priority job every second.
+    store.submit("k", "ordinary", now=0)
+    for second in range(1_000):
+        now = second * 1_000
+        store.submit("k", "urgent", now=now, priority=10)
+        if store.claim_next("w", now, LEASE).payload == "ordinary":
+            break
+    assert now == 600_000  # exactly the ten-minute head start; the older job wins the tie
+
+
+def test_a_high_priority_does_not_make_a_scheduled_job_early(store):
+    store.submit("k", "urgent but later", now=0, run_at=5_000, priority=10)
+    store.submit("k", "now", now=0, priority=-10)
+    assert store.claim_next("w", 4_999, LEASE).payload == "now"
+    assert store.claim_next("w", 4_999, LEASE) is None
+
+
+def test_claiming_reads_jobs_in_order_instead_of_sorting_them(store):
+    plan = " ".join(row[3] for row in store._conn.execute(
+        f"EXPLAIN QUERY PLAN SELECT * FROM jobs WHERE state = 'queued' AND run_after <= ? "
+        f"ORDER BY {store_module._RANK}, job_id LIMIT 1", (0,)))
+    assert "jobs_runnable" in plan
+    assert "TEMP B-TREE" not in plan
+
+
 def test_claim_next_by_kind(store):
     store.submit("email", 1, now=0)
     store.submit("report", 2, now=0)
@@ -241,6 +274,7 @@ def test_list_and_counts(store):
         "state = 'paused'",
         "payload = 'not json'",
         "kind = ' padded'",
+        "priority = 11",
     ],
 )
 def test_schema_rejects_impossible_jobs(store, path, update):
@@ -261,7 +295,6 @@ def test_duplicate_idempotency_key_is_refused_by_the_database(store, path):
 def test_update_is_refused_if_the_row_changed_underneath(store, path):
     # Simulate a write that bypassed the lock: the job changes between our read and our write.
     from jobrunner import jobs as pure
-    from jobrunner import store as store_module
 
     store.submit("k", {}, now=0)
     before = store.get(1)
