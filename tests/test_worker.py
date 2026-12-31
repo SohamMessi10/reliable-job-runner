@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from jobrunner import JobStore, Permanent, Retryable, RetryPolicy, State, Worker
+from jobrunner import Cancelled, JobStore, Permanent, Retryable, RetryPolicy, State, Worker
 from jobrunner.handlers import HANDLERS, summarize_csv
 
 LEASE = 30_000
@@ -208,6 +208,73 @@ def test_a_crashed_worker_leaves_the_job_running_until_its_lease_expires(store, 
     assert "lease held by doomed expired" not in (store.get(job.job_id).last_error or "")  # success clears it
 
 
+# --- cancelling -------------------------------------------------------------
+
+
+def test_a_cancelled_job_stops_at_its_next_heartbeat(store, clock):
+    steps = []
+
+    def long_job(payload, ctx):
+        try:
+            for step in range(5):
+                steps.append(step)
+                if step == 1:
+                    store.cancel(ctx.job_id, clock.now)  # somebody else, meanwhile
+                ctx.heartbeat()
+        except Cancelled:
+            steps.append("cleaned up")
+            raise
+
+    job = submit(store, clock)
+    worker = make_worker(store, clock, {"echo": long_job})
+    outcome = worker.run_once()
+    assert (outcome.status, store.get(job.job_id).state) == ("cancelled", State.CANCELLED)
+    assert steps == [0, 1, "cleaned up"]
+    clock.advance(10 * LEASE)
+    assert worker.run_once() is None  # not retried, not recovered
+
+
+def test_a_handler_that_never_looks_up_finishes_its_work(store, clock):
+    def short_job(payload, ctx):
+        store.cancel(ctx.job_id, clock.now)
+        return "done"
+
+    job = submit(store, clock)
+    assert make_worker(store, clock, {"echo": short_job}).run_once().status == "succeeded"
+    assert store.get(job.job_id).result == "done"
+
+
+def test_a_failure_after_a_cancel_is_not_retried(store, clock):
+    def fails(payload, ctx):
+        store.cancel(ctx.job_id, clock.now)
+        raise Retryable("upstream timed out")
+
+    job = submit(store, clock)
+    assert make_worker(store, clock, {"echo": fails}).run_once().status == "cancelled"
+    assert store.get(job.job_id).last_error == "upstream timed out"
+
+
+def test_cleaning_up_past_the_lease_loses_the_job(store, clock):
+    def slow_cleanup(payload, ctx):
+        store.cancel(ctx.job_id, clock.now)
+        try:
+            ctx.heartbeat()
+        finally:
+            clock.advance(LEASE)
+
+    submit(store, clock)
+    assert make_worker(store, clock, {"echo": slow_cleanup}).run_once().status == "lease_lost"
+
+
+def test_raising_cancelled_when_nobody_asked_is_a_failure(store, clock):
+    def confused(payload, ctx):
+        raise Cancelled("just because")
+
+    job = submit(store, clock)
+    assert make_worker(store, clock, {"echo": confused}).run_once().status == "failed"
+    assert "nobody asked to cancel" in store.get(job.job_id).last_error
+
+
 # --- the loop ---------------------------------------------------------------
 
 
@@ -261,7 +328,7 @@ def test_stop_lets_the_current_job_finish(store, clock):
     worker.handlers = {"echo": handler}
     outcomes = run_with_deadline(worker)
     assert [o.status for o in outcomes] == ["succeeded"]  # finished the current job, didn't start the next
-    assert store.counts() == {"queued": 1, "running": 0, "succeeded": 1, "failed": 0}
+    assert store.counts() == {"queued": 1, "running": 0, "succeeded": 1, "failed": 0, "cancelled": 0}
 
 
 # --- the demo handler -------------------------------------------------------

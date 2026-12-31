@@ -40,7 +40,8 @@ def test_submit_creates_a_queued_job(client):
     assert response.json() == {
         "job_id": 1, "kind": "sleep", "state": "queued", "attempts": 0, "max_attempts": 2,
         "run_after_ms": NOW, "lease_owner": None, "lease_expires_at_ms": None,
-        "payload": {"seconds": 0}, "result": None, "last_error": None, "idempotency_key": None,
+        "payload": {"seconds": 0}, "result": None, "last_error": None, "idempotency_key": None, "priority": 0,
+        "cancel_requested": False,
     }
 
 
@@ -62,6 +63,19 @@ def test_reused_key_with_a_different_request_is_a_conflict(client):
     assert client.get("/stats").json()["queued"] == 1
 
 
+def test_a_job_can_be_scheduled(client):
+    response = post(client, SLEEP | {"run_at_ms": NOW + 60_000})
+    assert (response.status_code, response.json()["run_after_ms"]) == (201, NOW + 60_000)
+    assert post(client, SLEEP | {"run_at_ms": 5}).json()["run_after_ms"] == NOW  # the past means now
+
+
+def test_a_job_can_be_urgent(client, db):
+    post(client, SLEEP)
+    assert post(client, SLEEP | {"priority": 10}).json()["priority"] == 10
+    with JobStore.open(db) as store:
+        assert store.claim_next("w", now=NOW, lease_ms=30_000).job_id == 2
+
+
 def test_requests_without_a_key_are_independent(client):
     post(client, SLEEP)
     post(client, SLEEP)
@@ -78,6 +92,10 @@ def test_requests_without_a_key_are_independent(client):
         ({"kind": "sleep", "max_attempts": 0}, "greater than or equal to 1"),
         ({"kind": "sleep", "max_attempts": 21}, "less than or equal to 20"),
         ({"kind": "sleep", "max_attempts": "3"}, "valid integer"),
+        ({"kind": "sleep", "priority": 11}, "less than or equal to 10"),
+        ({"kind": "sleep", "priority": 1.0}, "valid integer"),
+        ({"kind": "sleep", "run_at_ms": -1}, "greater than or equal to 0"),
+        ({"kind": "sleep", "run_at_ms": 10**18}, "less than or equal to"),
     ],
 )
 def test_invalid_submissions_are_422(client, body, detail):
@@ -127,9 +145,41 @@ def test_list_filters_by_state_and_limits(client, db):
     assert client.get("/jobs?limit=0").status_code == 422
 
 
+def cancel(client, job_id, **headers):
+    # An empty body, but still a POST: browsers and curl send Content-Length: 0.
+    return client.post(f"/jobs/{job_id}/cancel", headers=headers)
+
+
+def test_cancel_a_queued_job(client):
+    post(client, SLEEP)
+    response = cancel(client, 1)
+    assert (response.status_code, response.json()["state"]) == (200, "cancelled")
+    assert cancel(client, 1).status_code == 200  # a retried request is harmless
+    assert client.get("/stats").json()["cancelled"] == 1
+
+
+def test_cancel_a_running_job_is_accepted_not_done(client, db):
+    post(client, SLEEP)
+    with JobStore.open(db) as store:
+        store.claim_next("w", now=NOW, lease_ms=30_000)
+    response = cancel(client, 1)
+    assert response.status_code == 202
+    assert (response.json()["state"], response.json()["cancel_requested"]) == ("running", True)
+
+
+def test_cancel_refuses_finished_unknown_and_cross_site(client, db):
+    post(client, SLEEP)
+    assert cancel(client, 1, Origin="http://evil.example").status_code == 403
+    with JobStore.open(db) as store:
+        store.complete(1, store.claim_next("w", now=NOW, lease_ms=30_000).token, now=NOW)
+    response = cancel(client, 1)
+    assert (response.status_code, response.json()["detail"]) == (409, "job 1 already succeeded")
+    assert cancel(client, 9).status_code == 404
+
+
 def test_stats(client):
     post(client, SLEEP)
-    assert client.get("/stats").json() == {"queued": 1, "running": 0, "succeeded": 0, "failed": 0}
+    assert client.get("/stats").json() == {"queued": 1, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
 
 
 def test_status_reflects_the_worker(client, db):

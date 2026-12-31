@@ -5,12 +5,14 @@ raising:
 
 - `Retryable(...)`: temporary, try again later (a timeout, a rate limit).
 - `Permanent(...)`: retrying won't help (missing file, invalid input).
+- `Cancelled`: raised for the handler by `ctx.heartbeat()` when somebody cancelled the job.
 - anything else: unexpected. Treated as retryable, since many unexpected errors
   are transient, but bounded by the job's max_attempts, so a bug stops after a
   few attempts with its error recorded.
 
 Long-running handlers call `ctx.heartbeat()` now and then to extend their lease,
-so a slow job isn't mistaken for an abandoned one.
+so a slow job isn't mistaken for an abandoned one. That is also where a handler
+hears that its job was cancelled. It can catch `Cancelled` to clean up, then re-raise it.
 
 The clock and the sleep function are injected. Tests pass fake ones and
 simulate minutes of retries and lease expiries in milliseconds.
@@ -42,6 +44,10 @@ class Permanent(Exception):
     """The job can never succeed as submitted; stop retrying."""
 
 
+class Cancelled(Exception):
+    """Somebody cancelled this job. Let it leave the handler, after any cleaning up."""
+
+
 def system_clock_ms() -> int:
     return time.time_ns() // 1_000_000
 
@@ -57,8 +63,13 @@ class JobContext:
     _lease_ms: int
 
     def heartbeat(self) -> None:
-        """Extend this attempt's lease. Raises TransitionError if the lease was already lost."""
-        self._store.extend_lease(self.job_id, self.attempt, self._clock(), self._lease_ms)
+        """Extend this attempt's lease.
+
+        Raises Cancelled if the job was cancelled, or TransitionError if the lease was already lost.
+        """
+        job = self._store.extend_lease(self.job_id, self.attempt, self._clock(), self._lease_ms)
+        if job.cancel_requested:
+            raise Cancelled(f"job {self.job_id} was cancelled")
 
 
 @dataclass(frozen=True)
@@ -66,7 +77,7 @@ class Outcome:
     """What happened to one claimed job."""
 
     job: Job
-    status: str  # "succeeded", "retrying", "failed", or "lease_lost"
+    status: str  # "succeeded", "retrying", "failed", "cancelled", or "lease_lost"
     detail: str = ""
 
 
@@ -133,6 +144,8 @@ class Worker:
 
         try:
             result = handler(job.payload, ctx)
+        except Cancelled:
+            return self._record_stop(job)
         except Permanent as exc:
             return self._record_failure(job, f"{exc}", retryable=False)
         except Retryable as exc:
@@ -163,6 +176,16 @@ class Worker:
         except TransitionError as exc:
             log.warning("job %d failed after losing its lease; failure not recorded: %s", job.job_id, exc)
             return Outcome(self.store.get(job.job_id), "lease_lost", str(exc))
-        status = "retrying" if after.state is State.QUEUED else "failed"
+        status = {State.QUEUED: "retrying", State.CANCELLED: "cancelled"}.get(after.state, "failed")
         log.warning("job %d attempt %d failed (%s): %s", job.job_id, job.attempts, status, error)
         return Outcome(after, status, error)
+
+    def _record_stop(self, job: Job) -> Outcome:
+        try:
+            after = self.store.stop_cancelled(job.job_id, job.token, self.clock())
+        except TransitionError as exc:
+            # Either the lease ran out while the handler cleaned up, or the handler raised
+            # Cancelled itself. fail() tells the two apart, and refuses the first.
+            return self._record_failure(job, f"handler stopped as if cancelled: {exc}", retryable=False)
+        log.info("job %d cancelled during attempt %d", job.job_id, job.attempts)
+        return Outcome(after, "cancelled")

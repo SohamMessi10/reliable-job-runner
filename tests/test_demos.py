@@ -52,6 +52,13 @@ def test_duplicate_submission_creates_one_job(tmp_path):
     assert result["jobs_created"] == 1
 
 
+def test_a_running_job_stops_soon_after_it_is_cancelled(tmp_path):
+    result = demos.cancel_running(tmp_path)
+    assert (result["state"], result["attempts"]) == ("cancelled", 1)
+    assert result["stopped_after_ms"] <= 3_000  # one heartbeat (1 s) plus slack, not the job's 30 s
+    assert result["next_job"] == "succeeded"  # the worker survived and moved on
+
+
 @pytest.mark.parametrize("n_jobs", [40])
 def test_more_workers_help_when_jobs_wait(tmp_path, n_jobs):
     result = demos.throughput(tmp_path, worker_counts=(1, 4), workloads=((0.05, n_jobs),))

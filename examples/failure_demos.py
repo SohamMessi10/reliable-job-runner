@@ -1,7 +1,7 @@
 """Break the job runner on purpose, with real processes and real time, and show what happens.
 
     python examples/failure_demos.py            # all scenarios, about 30 seconds
-    python examples/failure_demos.py kill       # one scenario: kill, stale, retries, duplicate, throughput
+    python examples/failure_demos.py kill       # one scenario: kill, stale, retries, duplicate, cancel, throughput
 
 Each scenario returns its measurements as a dict, which tests/test_demos.py checks, so
 what the README says these demos show stays true.
@@ -242,7 +242,37 @@ def duplicate_submission(workdir: Path, port: int | None = None) -> dict:
             "same_job": first[2]["job_id"] == second[2]["job_id"], "jobs_created": jobs_created}
 
 
-# --- 5. throughput -------------------------------------------------------------------
+# --- 5. cancelling a job that is already running ---------------------------------------
+
+
+def cancel_running(workdir: Path, seconds: int = 30) -> dict:
+    """Cancel a long job from another process; its worker stops it and moves on to the next job."""
+    _say(f"5. Cancelling a {seconds} s job while it runs")
+    db = workdir / "cancel.db"
+    with JobStore.open(db, create=True) as store:
+        store.submit("sleep", {"seconds": seconds}, now=system_clock_ms())
+        store.submit("sleep", {"seconds": 0}, now=system_clock_ms())
+    worker = _start_worker(db, "worker")
+    try:
+        _wait(lambda: _job(db, 1).state is State.RUNNING)
+        time.sleep(0.3)  # let it get going
+        asked = subprocess.run([PY, "-m", "jobrunner.cli", "cancel", str(db), "1"],
+                               capture_output=True, text=True, check=True)
+        asked_at = time.monotonic()
+        _say(f"   {asked.stdout.strip()}")
+        stopped_at = _wait(lambda: _job(db, 1).state.terminal)
+        _wait(lambda: _job(db, 2).state.terminal)
+    finally:
+        _stop(worker)
+    job, following = _job(db, 1), _job(db, 2)
+    result = {"state": job.state.value, "attempts": job.attempts, "next_job": following.state.value,
+              "stopped_after_ms": round((stopped_at - asked_at) * 1000)}
+    _say(f"   job 1 {result['state']} {result['stopped_after_ms']} ms later (it sends a heartbeat every second); "
+         f"the same worker then ran job 2: {result['next_job']}")
+    return result
+
+
+# --- 6. throughput -------------------------------------------------------------------
 
 
 def throughput(workdir: Path, worker_counts: tuple[int, ...] = (1, 2, 4),
@@ -253,7 +283,7 @@ def throughput(workdir: Path, worker_counts: tuple[int, ...] = (1, 2, 4),
     SQLite allows one writer at a time, so more workers can't make that faster. Jobs that
     spend time waiting (like a network call) are where more workers help.
     """
-    _say(f"5. Throughput on {os.cpu_count()} CPUs, {platform.system()} {platform.machine()}, "
+    _say(f"6. Throughput on {os.cpu_count()} CPUs, {platform.system()} {platform.machine()}, "
          f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}")
     results: dict[str, dict[int, int]] = {}
     for seconds, n_jobs in workloads:
@@ -283,7 +313,7 @@ def throughput(workdir: Path, worker_counts: tuple[int, ...] = (1, 2, 4),
 
 
 SCENARIOS = {"kill": kill_mid_job, "stale": stale_worker, "retries": retries,
-             "duplicate": duplicate_submission, "throughput": throughput}
+             "duplicate": duplicate_submission, "cancel": cancel_running, "throughput": throughput}
 
 
 def main(argv: list[str]) -> int:

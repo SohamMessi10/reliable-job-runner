@@ -28,17 +28,29 @@ from pathlib import Path
 from typing import Any
 
 from jobrunner import jobs
-from jobrunner.jobs import Job, RetryPolicy, State, TransitionError
+from jobrunner.jobs import (
+    MAX_PRIORITY,
+    MIN_PRIORITY,
+    PRIORITY_HEAD_START_MS,
+    Job,
+    RetryPolicy,
+    State,
+    TransitionError,
+)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 LOCK_WAIT_SECONDS = 5.0
 
-_SCHEMA = """
+# The same order as Job.rank. The index below is on this exact expression, so SQLite reads
+# queued jobs in the right order instead of sorting them.
+_RANK = f"run_after - priority * {PRIORITY_HEAD_START_MS}"
+
+_SCHEMA = f"""
 CREATE TABLE jobs (
     job_id           INTEGER PRIMARY KEY,
     kind             TEXT NOT NULL CHECK (length(kind) > 0 AND kind = trim(kind)),
     payload          TEXT NOT NULL CHECK (json_valid(payload)),
-    state            TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed')),
+    state            TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
     attempts         INTEGER NOT NULL CHECK (attempts >= 0),
     max_attempts     INTEGER NOT NULL CHECK (max_attempts >= 1),
     run_after        INTEGER NOT NULL CHECK (run_after >= 0),
@@ -49,11 +61,14 @@ CREATE TABLE jobs (
     idempotency_key  TEXT UNIQUE CHECK (idempotency_key IS NULL OR length(trim(idempotency_key)) > 0),
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
+    priority         INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN {MIN_PRIORITY} AND {MAX_PRIORITY}),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
     CHECK (attempts <= max_attempts),
     -- Only a running job holds a lease, and it has started at least one attempt.
     CHECK ((state = 'running') = (lease_owner IS NOT NULL)),
     CHECK ((state = 'running') = (lease_expires_at IS NOT NULL)),
     CHECK (state <> 'running' OR attempts >= 1),
+    CHECK (state = 'running' OR cancel_requested = 0),
     -- A queued job always has an attempt left, or it would wait forever.
     CHECK (state <> 'queued' OR attempts < max_attempts),
     CHECK (state <> 'failed' OR last_error IS NOT NULL),
@@ -61,10 +76,14 @@ CREATE TABLE jobs (
 ) STRICT;
 
 -- Finding the next runnable job only has to look at queued rows.
-CREATE INDEX jobs_runnable ON jobs (run_after, job_id) WHERE state = 'queued';
+CREATE INDEX jobs_runnable ON jobs ({_RANK}, job_id) WHERE state = 'queued';
 -- Finding expired leases only has to look at running rows.
 CREATE INDEX jobs_leases ON jobs (lease_expires_at) WHERE state = 'running';
 """
+
+
+_V1_COLUMNS = ("job_id, kind, payload, state, attempts, max_attempts, run_after, lease_owner, lease_expires_at, "
+               "result, last_error, idempotency_key, created_at, updated_at")
 
 
 class StoreError(Exception):
@@ -98,6 +117,8 @@ class JobStore:
             if exists:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+                if version == 1 and "jobs" in tables:
+                    raise StoreError(f"{path} was made by an older version; run: jobrunner upgrade {path}")
                 if version != SCHEMA_VERSION or "jobs" not in tables:
                     raise StoreError(f"{path} is not a job runner file (schema version {version})")
             else:
@@ -105,10 +126,7 @@ class JobStore:
                 # stored in the file, and it can't be changed inside a transaction.
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("BEGIN IMMEDIATE")
-                for statement in _SCHEMA.split(";"):
-                    if statement.strip():
-                        conn.execute(statement)
-                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                _create_tables(conn)
                 conn.execute("COMMIT")
         except sqlite3.DatabaseError as exc:
             conn.close()
@@ -122,6 +140,38 @@ class JobStore:
             raise
         return cls(conn, path)
 
+    @staticmethod
+    def upgrade(path: str | Path) -> bool:
+        """Bring a file from an older version up to date. Returns False if it already was.
+
+        It all happens in one transaction, so an interrupted upgrade leaves the old file intact.
+        """
+        path = Path(path)
+        if not path.is_file():
+            raise StoreError(f"{path} does not exist")
+        conn = _connect(path, mode="rw")
+        try:
+            conn.execute("BEGIN IMMEDIATE")  # before reading the version: two upgrades can't both start
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            has_jobs = conn.execute("SELECT count(*) FROM sqlite_schema WHERE name = 'jobs'").fetchone()[0]
+            if version == SCHEMA_VERSION and has_jobs:
+                return False
+            if version != 1 or not has_jobs:
+                raise StoreError(f"{path} is not a job runner file (schema version {version})")
+            # SQLite can't change a CHECK constraint in place, so copy the rows into a new table.
+            conn.execute("DROP INDEX jobs_runnable")
+            conn.execute("DROP INDEX jobs_leases")
+            conn.execute("ALTER TABLE jobs RENAME TO jobs_v1")
+            _create_tables(conn)
+            conn.execute(f"INSERT INTO jobs ({_V1_COLUMNS}) SELECT {_V1_COLUMNS} FROM jobs_v1")
+            conn.execute("DROP TABLE jobs_v1")
+            conn.execute("COMMIT")
+            return True
+        except sqlite3.DatabaseError as exc:
+            raise StoreError(f"{path} could not be upgraded: {exc}") from None
+        finally:
+            conn.close()  # rolls back whatever wasn't committed
+
     def close(self) -> None:
         self._conn.close()
 
@@ -134,12 +184,14 @@ class JobStore:
     # --- submitting -----------------------------------------------------------
 
     def submit(self, kind: str, payload: Any, now: int, *, policy: RetryPolicy = RetryPolicy(),
-               idempotency_key: str | None = None) -> tuple[Job, bool]:
-        """Add a job. Returns (job, created).
+               idempotency_key: str | None = None, run_at: int | None = None,
+               priority: int = 0) -> tuple[Job, bool]:
+        """Add a job, to run now or from `run_at` on. Returns (job, created).
 
         With an idempotency key that was used before for the same kind and payload, the
         existing job is returned and created is False, so retrying a submission is safe.
-        Reusing a key for a different request raises IdempotencyConflict.
+        Reusing a key for a different request raises IdempotencyConflict. The existing job
+        keeps its own schedule and priority: "in ten minutes" asked twice is two different times.
         """
         payload_text = _to_json(payload, "payload")
         with self._transaction() as conn:
@@ -154,12 +206,12 @@ class JobStore:
                         )
                     return existing, False
             job_id = conn.execute("SELECT coalesce(max(job_id), 0) + 1 FROM jobs").fetchone()[0]
-            job = jobs.submit(job_id, kind, payload, now, policy, idempotency_key)
+            job = jobs.submit(job_id, kind, payload, now, policy, idempotency_key, run_at, priority)
             conn.execute(
                 "INSERT INTO jobs (job_id, kind, payload, state, attempts, max_attempts, run_after, "
-                "idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "idempotency_key, created_at, updated_at, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (job.job_id, job.kind, payload_text, job.state.value, job.attempts, job.max_attempts,
-                 job.run_after, job.idempotency_key, now, now),
+                 job.run_after, job.idempotency_key, now, now, job.priority),
             )
         return job, True
 
@@ -186,13 +238,17 @@ class JobStore:
     # --- the lifecycle, one transaction per step ----------------------------------
 
     def claim_next(self, worker: str, now: int, lease_ms: int, kinds: tuple[str, ...] | None = None) -> Job | None:
-        """Claim the job that has been runnable longest, or return None if none is runnable."""
+        """Claim the next job, or return None if none is runnable.
+
+        The job that has been runnable longest goes first, after giving each priority point a
+        head start of PRIORITY_HEAD_START_MS.
+        """
         query = "SELECT * FROM jobs WHERE state = 'queued' AND run_after <= ?"
         params: list[Any] = [now]
         if kinds:
             query += f" AND kind IN ({', '.join('?' * len(kinds))})"
             params.extend(kinds)
-        query += " ORDER BY run_after, job_id LIMIT 1"
+        query += f" ORDER BY {_RANK}, job_id LIMIT 1"
         with self._transaction() as conn:
             row = conn.execute(query, params).fetchone()
             if row is None:
@@ -213,6 +269,13 @@ class JobStore:
              policy: RetryPolicy = RetryPolicy(), rand: Callable[[], float] = random.random) -> Job:
         return self._apply(job_id, now, lambda job: jobs.fail(job, token, now, error, retryable=retryable,
                                                               policy=policy, rand=rand))
+
+    def cancel(self, job_id: int, now: int) -> Job:
+        """Cancel a queued job, or ask the worker of a running one to stop."""
+        return self._apply(job_id, now, jobs.cancel)
+
+    def stop_cancelled(self, job_id: int, token: int, now: int) -> Job:
+        return self._apply(job_id, now, lambda job: jobs.stop_cancelled(job, token, now))
 
     def recover_expired(self, now: int, policy: RetryPolicy = RetryPolicy(),
                         rand: Callable[[], float] = random.random) -> list[Job]:
@@ -252,13 +315,21 @@ class JobStore:
         self._conn.execute("COMMIT")
 
 
+def _create_tables(conn: sqlite3.Connection) -> None:
+    for statement in _SCHEMA.split(";"):
+        if statement.strip():
+            conn.execute(statement)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
 def _save(conn: sqlite3.Connection, before: Job, after: Job, now: int) -> None:
     cursor = conn.execute(
         "UPDATE jobs SET state = ?, attempts = ?, run_after = ?, lease_owner = ?, lease_expires_at = ?, "
-        "result = ?, last_error = ?, updated_at = ? "
+        "result = ?, last_error = ?, cancel_requested = ?, updated_at = ? "
         "WHERE job_id = ? AND state = ? AND attempts = ?",
         (after.state.value, after.attempts, after.run_after, after.lease_owner, after.lease_expires_at,
-         None if after.result is None else _to_json(after.result, "result"), after.last_error, now,
+         None if after.result is None else _to_json(after.result, "result"), after.last_error,
+         int(after.cancel_requested), now,
          before.job_id, before.state.value, before.attempts),
     )
     if cursor.rowcount != 1:
@@ -272,7 +343,8 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         attempts=row["attempts"], max_attempts=row["max_attempts"], run_after=row["run_after"],
         lease_owner=row["lease_owner"], lease_expires_at=row["lease_expires_at"],
         result=None if row["result"] is None else json.loads(row["result"]),
-        last_error=row["last_error"], idempotency_key=row["idempotency_key"],
+        last_error=row["last_error"], idempotency_key=row["idempotency_key"], priority=row["priority"],
+        cancel_requested=bool(row["cancel_requested"]),
     )
 
 

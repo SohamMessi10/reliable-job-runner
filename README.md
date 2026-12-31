@@ -4,7 +4,7 @@
 
 A background job queue that retries temporary failures, gives up on permanent ones, recovers
 jobs from crashed workers, and never lets a stale worker overwrite a newer attempt. It runs on
-one machine, stores jobs in SQLite, and comes with a worker, an HTTP API, a command line, and a
+one machine, stores jobs in SQLite, supports priorities, scheduled jobs and cancelling, and comes with a worker, an HTTP API, a command line, and a
 script that breaks it on purpose to show it recovering.
 
 ## The problem
@@ -71,7 +71,7 @@ INFO job 2 (summarize_csv) attempt 1/5 started
 WARNING job 2 attempt 1 failed (failed): input file missing.csv does not exist
 INFO worker worker-1 stopped after 2 jobs
 $ jobrunner status jobs.db
-queued: 0  running: 0  succeeded: 1  failed: 1
+queued: 0  running: 0  succeeded: 1  failed: 1  cancelled: 0
 $ jobrunner status jobs.db 1
 job 1 (summarize_csv): succeeded, attempt 1 of 5
 result: {"columns": ["id", "city", "amount"], "numeric": {"amount": {"max": "19.99", "min": "-2.00", "sum": "23.00"}, "id": {"max": "3", "min": "1", "sum": "6"}}, "rows": 3}
@@ -80,6 +80,17 @@ result: {"columns": ["id", "city", "amount"], "numeric": {"amount": {"max": "19.
 The second submission with the same key didn't create a job. The missing file is a permanent
 error, so it failed after one attempt instead of being retried five times. (Log timestamps
 removed for width.)
+
+Jobs can also wait for a time, go ahead of others, or be called off:
+
+```bash
+jobrunner submit jobs.db sleep '{"seconds": 60}' --at 2027-01-31T09:00
+jobrunner submit jobs.db sleep '{"seconds": 60}' --delay-ms 5000 --priority 5
+jobrunner cancel jobs.db 3
+```
+
+A job file made by version 1 of the format needs `jobrunner upgrade jobs.db` once. Stop its workers
+first.
 
 ## Watching it recover
 
@@ -108,6 +119,10 @@ them on purpose. This is an actual run:
    first POST: 201 (job 1); retried POST: 200, Idempotent-Replayed: true (job 1)
    same key, different job: 409 (idempotency key 'checkout-41' was already used for job 1 with a different kind or payload)
    jobs in the database: 1
+
+5. Cancelling a 30 s job while it runs
+   asked worker to stop job 1; it stops at its next heartbeat
+   job 1 cancelled 607 ms later (it sends a heartbeat every second); the same worker then ran job 2: succeeded
 ```
 
 `tests/test_demos.py` runs the same scenarios and checks these outcomes, so the demo can't
@@ -133,6 +148,9 @@ quietly stop being true.
               │  retryable failure or lease expired,         │  permanent failure, or
               └───────── attempts left: wait (backoff) ──────┤  no attempts left
                                                              └──────────────────────► failed
+
+ cancel:  queued ──► cancelled
+          running ──► asked to stop ──► cancelled   (or succeeded, if it finishes first)
 ```
 
 Every transition is a pure function in `jobs.py`. Each one takes a job and the current time and
@@ -163,6 +181,18 @@ a few tries with `ErrorType: message` recorded.
 between 0 and `min(cap, base × 2^(n−1))`. The waits grow so a struggling service isn't hammered,
 and the randomness keeps many failed jobs from retrying at the same instant.
 
+**Priorities that can't starve anyone.** Strict priorities let a steady stream of urgent jobs block
+an ordinary one forever. Here each priority point (−10 to 10) counts as one extra minute of waiting.
+An urgent job still goes first, but a job that is ten points lower can be overtaken only by jobs that
+arrive in the next ten minutes. A job's place then depends on one number that never changes while it
+waits, so SQLite reads jobs in order from an index.
+
+**Cancelling a running job is a request.** Its handler is code in another process, and stopping it
+by force could leave work half done. So cancelling sets a flag, and the worker hears of it at the
+next `ctx.heartbeat()`, which raises `Cancelled`. The handler can clean up first. If the attempt fails
+or its worker dies, the cancel takes the place of the retry. If the handler finishes before it notices,
+the job succeeded, because the work was done.
+
 **Rules live in the database too.** The SQLite schema's CHECK constraints mirror the lifecycle's
 rules: only a running job holds a lease, a queued job always has an attempt left, and a failed job
 records an error. Even a row written by another tool can't describe an impossible job.
@@ -177,8 +207,9 @@ expiry.
 
 | Request | Responses |
 |---|---|
-| `POST /jobs` `{"kind", "payload", "max_attempts"}`, optional `Idempotency-Key` header | `201` created; `200` with `Idempotent-Replayed: true` for a repeat of an earlier request; `409` key reused for a different request; `413` body over 64 KiB; `422` invalid body or unknown kind |
+| `POST /jobs` `{"kind", "payload", "max_attempts", "run_at_ms", "priority"}`, optional `Idempotency-Key` header | `201` created; `200` with `Idempotent-Replayed: true` for a repeat of an earlier request; `409` key reused for a different request; `413` body over 64 KiB; `422` invalid body or unknown kind |
 | `GET /jobs/{id}` | the job, or `404` |
+| `POST /jobs/{id}/cancel` | `200` cancelled; `202` its worker was asked to stop; `409` already finished; `404` |
 | `GET /jobs?state=&limit=` | recent jobs, optionally filtered by state |
 | `GET /stats` | how many jobs are in each state |
 
@@ -198,9 +229,9 @@ The API has no accounts, so it is built for one computer, not the internet:
 
 ## Testing
 
-- **147 tests**, run in CI on Python 3.11–3.14 (Linux) and 3.13 (macOS).
+- **208 tests**, run in CI on Python 3.11–3.14 (Linux) and 3.13 (macOS).
 - **Stateful property tests (Hypothesis):** three simulated workers claim, stall, fail, and report
-  late with old tokens in random order, and every step must keep the lifecycle's rules.
+  late with old tokens in random order, while somebody cancels the job, and every step must keep the lifecycle's rules.
 - **Real concurrency:** separate processes race for the same jobs, and each must be claimed
   exactly once. The test also checks that several workers really competed, after the first
   version turned out to let one worker take 186 of 200 jobs.
@@ -237,7 +268,8 @@ your own machine.
 - **One machine.** SQLite is a local file. Running workers on several machines would need a
   database server, such as PostgreSQL with `SELECT ... FOR UPDATE SKIP LOCKED`.
 - **One writer at a time** limits throughput for very short jobs (see above).
-- **No priorities, cancellation, or scheduling at a set time.**
+- **Cancelling needs heartbeats.** A handler that never calls `ctx.heartbeat()` runs to the end.
+- **No repeating schedules.** A job can wait for one time; there is no "every Monday".
 - **At-least-once:** a handler can run more than once, so handlers with outside effects (sending
   an email, charging a card) must be idempotent themselves.
 - **Heartbeats are manual.** A long handler must call `ctx.heartbeat()`; one that blocks longer

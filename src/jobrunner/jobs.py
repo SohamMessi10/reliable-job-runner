@@ -10,6 +10,14 @@ TransitionError and leaves the job exactly as it was.
       ▲                  │
       └── retry ◄── fail / lease expired ──► failed (no attempts left, or permanent)
 
+    queued ──cancel──► cancelled
+    running ──cancel──► still running, with cancel_requested set, until the worker stops
+
+Cancelling a running job can only be a request: the handler is code in another process, and
+the job is over when that worker says so (or is lost). It ends as cancelled when the worker
+stops for it, or when the attempt would otherwise have been retried. If the handler finishes
+first, the work was done, so the job succeeded.
+
 Each claim increments `attempts`, and that number is the fencing token: a
 worker must present it to complete, fail, or extend the job, so a worker whose
 lease already expired can't overwrite a newer attempt.
@@ -23,6 +31,11 @@ from enum import Enum
 from typing import Any, Callable
 
 MAX_ERROR_LENGTH = 2_000
+MIN_PRIORITY, MAX_PRIORITY = -10, 10
+# Each priority point counts as this much extra time spent waiting. So an urgent job goes first,
+# but a job that has already waited long enough can't be overtaken forever.
+PRIORITY_HEAD_START_MS = 60_000
+MAX_TIME_MS = 253_402_300_799_999  # the end of the year 9999
 
 
 class State(str, Enum):
@@ -30,10 +43,11 @@ class State(str, Enum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
     @property
     def terminal(self) -> bool:
-        return self in (State.SUCCEEDED, State.FAILED)
+        return self in (State.SUCCEEDED, State.FAILED, State.CANCELLED)
 
 
 class TransitionError(Exception):
@@ -88,23 +102,37 @@ class Job:
     result: Any = None
     last_error: str | None = None
     idempotency_key: str | None = None
+    priority: int = 0
+    cancel_requested: bool = False  # only while running
 
     @property
     def token(self) -> int:
         """The fencing token of the current attempt."""
         return self.attempts
 
+    @property
+    def rank(self) -> int:
+        """Among jobs that can run now, the lowest rank goes first."""
+        return self.run_after - self.priority * PRIORITY_HEAD_START_MS
+
 
 def submit(job_id: int, kind: str, payload: Any, now: int, policy: RetryPolicy = RetryPolicy(),
-           idempotency_key: str | None = None) -> Job:
-    """A new job, ready to run immediately."""
+           idempotency_key: str | None = None, run_at: int | None = None, priority: int = 0) -> Job:
+    """A new job, ready to run immediately, or from `run_at` on. A time in the past means now."""
     if not isinstance(kind, str) or not kind.strip() or kind != kind.strip():
         raise ValueError(f"job kind must be non-empty text without surrounding spaces, got {kind!r}")
     if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
         raise ValueError("idempotency key must be non-empty text when given")
     _check_time(now)
+    if run_at is not None:
+        _check_time(run_at)
+        if run_at > MAX_TIME_MS:
+            raise ValueError(f"run_at is after the year 9999: {run_at}")
+    if isinstance(priority, bool) or not isinstance(priority, int) or not MIN_PRIORITY <= priority <= MAX_PRIORITY:
+        raise ValueError(f"priority must be a whole number from {MIN_PRIORITY} to {MAX_PRIORITY}, got {priority!r}")
     return Job(job_id, kind, payload, State.QUEUED, attempts=0, max_attempts=policy.max_attempts,
-               run_after=now, idempotency_key=idempotency_key)
+               run_after=now if run_at is None else max(now, run_at), idempotency_key=idempotency_key,
+               priority=priority)
 
 
 def claim(job: Job, worker: str, now: int, lease_ms: int) -> Job:
@@ -135,7 +163,27 @@ def complete(job: Job, token: int, now: int, result: Any = None) -> Job:
     _check_time(now)
     _check_owner(job, token, now)
     return replace(job, state=State.SUCCEEDED, lease_owner=None, lease_expires_at=None,
-                   result=result, last_error=None)
+                   result=result, last_error=None, cancel_requested=False)
+
+
+def cancel(job: Job) -> Job:
+    """Cancel a queued job, or ask the worker of a running one to stop. Asking twice is harmless."""
+    if job.state is State.QUEUED:
+        return replace(job, state=State.CANCELLED)
+    if job.state is State.RUNNING:
+        return replace(job, cancel_requested=True)
+    if job.state is State.CANCELLED:
+        return job
+    raise TransitionError(f"job {job.job_id} already {job.state.value}")
+
+
+def stop_cancelled(job: Job, token: int, now: int) -> Job:
+    """The worker stopped this attempt because the job was cancelled."""
+    _check_time(now)
+    _check_owner(job, token, now)
+    if not job.cancel_requested:
+        raise TransitionError(f"nobody asked to cancel job {job.job_id}")
+    return replace(job, state=State.CANCELLED, lease_owner=None, lease_expires_at=None, cancel_requested=False)
 
 
 def fail(job: Job, token: int, now: int, error: str, *, retryable: bool, policy: RetryPolicy = RetryPolicy(),
@@ -160,10 +208,12 @@ def expire_lease(job: Job, now: int, policy: RetryPolicy = RetryPolicy(),
 
 def check_invariants(job: Job) -> None:
     """Raise AssertionError if a job is in a state the lifecycle can't produce."""
+    assert MIN_PRIORITY <= job.priority <= MAX_PRIORITY, f"priority {job.priority} out of range"
     assert 0 <= job.attempts <= job.max_attempts, f"attempts {job.attempts} outside 0..{job.max_attempts}"
     running = job.state is State.RUNNING
     assert (job.lease_owner is not None) == running, "only a running job has a lease owner"
     assert (job.lease_expires_at is not None) == running, "only a running job has a lease expiry"
+    assert running or not job.cancel_requested, "only a running job can have a cancel request waiting"
     if running:
         assert job.attempts >= 1, "a running job has started at least one attempt"
     if job.state is State.QUEUED:
@@ -180,8 +230,10 @@ def check_invariants(job: Job) -> None:
 
 def _after_failure(job: Job, now: int, error: str, retryable: bool, policy: RetryPolicy,
                    rand: Callable[[], float]) -> Job:
-    released = replace(job, lease_owner=None, lease_expires_at=None, last_error=error)
+    released = replace(job, lease_owner=None, lease_expires_at=None, last_error=error, cancel_requested=False)
     if retryable and job.attempts < job.max_attempts:
+        if job.cancel_requested:  # in place of the retry
+            return replace(released, state=State.CANCELLED)
         return replace(released, state=State.QUEUED, run_after=now + policy.backoff(job.attempts, rand))
     return replace(released, state=State.FAILED)
 

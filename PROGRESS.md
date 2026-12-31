@@ -112,6 +112,16 @@
 show crash recovery, fencing, retries, and idempotent submission; CI, README, and limitations
 are in place.
 
+### Milestone 7: Scheduling, priorities, and cancelling (2026-12-31)
+- `run_at` holds a new job back; `--at`, `--delay-ms` and `run_at_ms` set it.
+- Priorities from −10 to 10, each point worth one minute of waiting. Bounded, so nothing starves, and
+  indexable, so claiming doesn't sort.
+- `cancel` ends a queued job and asks a running one's worker to stop at its next heartbeat. The
+  stateful tests gained cancelling and stopping, and a rule: a cancelled job never starts again.
+- File format 2, with `jobrunner upgrade` for older files. Also checked by hand on a file written by the
+  real earlier version.
+- Mutation testing by hand: 10 deliberate bugs, all caught.
+
 ## Commands verified
 
 | Where | Python | Command | Result |
@@ -126,11 +136,11 @@ are in place.
 | Claude's Linux workspace | 3.13 | `python examples/failure_demos.py` | numbers in docs/design.md |
 | Claude's Linux workspace | 3.11, 3.13, 3.14 | `python -m pytest`, dev and ci profiles | 147 passed (milestone 6) |
 
+| Claude's Linux workspace | 3.13 | `python -m pytest` | 208 passed (milestone 7) |
+
 ## Next
 
-- Optional: priorities, cancellation, scheduled jobs, or a PostgreSQL backend with `SKIP LOCKED`
-  for several machines.
-- Check GitHub Actions after pushing milestone 6.
+- Optional: a PostgreSQL backend with `SKIP LOCKED` for several machines, or repeating schedules.
 
 ## Concepts to review
 - At-least-once vs exactly-once delivery, and why idempotency matters.

@@ -1,10 +1,13 @@
 """HTTP API: submit jobs and check on them.
 
-    POST /jobs            {"kind": ..., "payload": ..., "max_attempts": 3}
+    POST /jobs            {"kind": ..., "payload": ..., "max_attempts": 3, "run_at_ms": ..., "priority": 0}
                           optional header Idempotency-Key: <client-chosen id>
                           201 created · 200 replay of an earlier identical request · 409 key reused
                           for a different request · 413 body too large · 422 invalid
     GET  /jobs/{id}       one job (404 if unknown)
+    POST /jobs/{id}/cancel
+                          200 cancelled · 202 its worker was asked to stop · 404 unknown
+                          409 already finished
     GET  /jobs?state=     recent jobs, optionally filtered by state
     GET  /stats           how many jobs are in each state
 
@@ -26,7 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from jobrunner.handlers import HANDLERS
-from jobrunner.jobs import Job, RetryPolicy, State
+from jobrunner.jobs import MAX_PRIORITY, MAX_TIME_MS, MIN_PRIORITY, Job, RetryPolicy, State, TransitionError
 from jobrunner.store import IdempotencyConflict, JobNotFound, JobStore, StoreError
 from jobrunner.worker import system_clock_ms
 
@@ -42,6 +45,10 @@ class SubmitJob(BaseModel):
     kind: str = Field(min_length=1, max_length=100)
     payload: Any = None
     max_attempts: int = Field(default=RetryPolicy().max_attempts, ge=1, le=20, strict=True)
+    run_at_ms: int | None = Field(default=None, ge=0, le=MAX_TIME_MS, strict=True,
+                                  description="Run no earlier than this. A time in the past means now.")
+    priority: int = Field(default=0, ge=MIN_PRIORITY, le=MAX_PRIORITY, strict=True,
+                          description="Higher goes first. Each point counts as a minute of waiting.")
 
 
 def job_json(job: Job) -> dict:
@@ -58,6 +65,8 @@ def job_json(job: Job) -> dict:
         "result": job.result,
         "last_error": job.last_error,
         "idempotency_key": job.idempotency_key,
+        "priority": job.priority,
+        "cancel_requested": job.cancel_requested,
     }
 
 
@@ -115,7 +124,8 @@ def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_m
             with open_store(request) as store:
                 job, created = store.submit(body.kind, body.payload, clock(),
                                             policy=RetryPolicy(max_attempts=body.max_attempts),
-                                            idempotency_key=idempotency_key)
+                                            idempotency_key=idempotency_key, run_at=body.run_at_ms,
+                                            priority=body.priority)
         except IdempotencyConflict as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
@@ -133,6 +143,19 @@ def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_m
                 return job_json(store.get(job_id))
         except JobNotFound:
             raise HTTPException(404, f"there is no job {job_id}") from None
+
+    @app.post("/jobs/{job_id}/cancel")
+    def cancel_job(job_id: int, request: Request, response: Response) -> dict:
+        try:
+            with open_store(request) as store:
+                job = store.cancel(job_id, clock())
+        except JobNotFound:
+            raise HTTPException(404, f"there is no job {job_id}") from None
+        except TransitionError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if job.cancel_requested:
+            response.status_code = 202  # accepted: the worker still has to stop
+        return job_json(job)
 
     @app.get("/jobs")
     def list_jobs(request: Request, state: State | None = None,
