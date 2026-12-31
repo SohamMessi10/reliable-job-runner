@@ -69,6 +69,105 @@ def test_open_rejects_other_files(path, tmp_path):
         JobStore.open(other)
 
 
+# --- files from older versions ----------------------------------------------
+
+# The version 1 table, exactly as released. Don't edit it to follow the current one.
+SCHEMA_V1 = """
+CREATE TABLE jobs (
+    job_id           INTEGER PRIMARY KEY,
+    kind             TEXT NOT NULL CHECK (length(kind) > 0 AND kind = trim(kind)),
+    payload          TEXT NOT NULL CHECK (json_valid(payload)),
+    state            TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed')),
+    attempts         INTEGER NOT NULL CHECK (attempts >= 0),
+    max_attempts     INTEGER NOT NULL CHECK (max_attempts >= 1),
+    run_after        INTEGER NOT NULL CHECK (run_after >= 0),
+    lease_owner      TEXT,
+    lease_expires_at INTEGER,
+    result           TEXT CHECK (result IS NULL OR json_valid(result)),
+    last_error       TEXT,
+    idempotency_key  TEXT UNIQUE CHECK (idempotency_key IS NULL OR length(trim(idempotency_key)) > 0),
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    CHECK (attempts <= max_attempts),
+    CHECK ((state = 'running') = (lease_owner IS NOT NULL)),
+    CHECK ((state = 'running') = (lease_expires_at IS NOT NULL)),
+    CHECK (state <> 'running' OR attempts >= 1),
+    CHECK (state <> 'queued' OR attempts < max_attempts),
+    CHECK (state <> 'failed' OR last_error IS NOT NULL),
+    CHECK (state <> 'succeeded' OR last_error IS NULL)
+) STRICT;
+CREATE INDEX jobs_runnable ON jobs (run_after, job_id) WHERE state = 'queued';
+CREATE INDEX jobs_leases ON jobs (lease_expires_at) WHERE state = 'running';
+INSERT INTO jobs VALUES
+    (1, 'k', '{"n":1}', 'succeeded', 1, 3, 0, NULL, NULL, '"done"', NULL, 'key-1', 0, 5),
+    (2, 'k', '{"n":2}', 'failed',    3, 3, 0, NULL, NULL, NULL, 'boom', NULL, 0, 6),
+    (3, 'k', '{"n":3}', 'running',   1, 3, 0, 'old-worker', 900, NULL, NULL, NULL, 0, 7),
+    (4, 'k', '{"n":4}', 'queued',    0, 3, 50, NULL, NULL, NULL, NULL, 'key-4', 0, 0);
+PRAGMA user_version = 1;
+"""
+
+
+@pytest.fixture
+def old_file(path):
+    conn = raw(path)
+    conn.executescript(SCHEMA_V1)
+    conn.close()
+    return path
+
+
+def test_an_older_file_is_refused_with_the_command_that_fixes_it(old_file):
+    with pytest.raises(StoreError, match="run: jobrunner upgrade"):
+        JobStore.open(old_file)
+
+
+def test_upgrading_keeps_every_job(old_file):
+    columns = store_module._V1_COLUMNS
+    before = raw(old_file).execute(f"SELECT {columns} FROM jobs ORDER BY job_id").fetchall()
+    assert JobStore.upgrade(old_file) is True
+    assert raw(old_file).execute(f"SELECT {columns} FROM jobs ORDER BY job_id").fetchall() == before
+    with JobStore.open(old_file) as store:
+        for job in store.list():
+            check_invariants(job)
+            assert (job.priority, job.cancel_requested) == (0, False)
+        # The job a worker held when it was upgraded still recovers, and the new features work.
+        assert [j.job_id for j in store.recover_expired(900, POLICY, HALF)] == [3]
+        assert store.submit("k", {"n": 4}, now=0, idempotency_key="key-4") == (store.get(4), False)
+        assert store.submit("k", {}, now=60, priority=5)[0].job_id == 5
+        assert store.claim_next("w", 60, LEASE).job_id == 5
+        assert store.cancel(4, now=60).state is State.CANCELLED
+
+
+def test_an_upgraded_file_has_the_same_schema_as_a_new_one(old_file, tmp_path):
+    JobStore.upgrade(old_file)
+    JobStore.open(tmp_path / "new.db", create=True).close()
+    schema = "SELECT type, name, sql FROM sqlite_schema ORDER BY type, name"
+    assert raw(old_file).execute(schema).fetchall() == raw(tmp_path / "new.db").execute(schema).fetchall()
+
+
+def test_upgrading_again_does_nothing(old_file):
+    JobStore.upgrade(old_file)
+    assert JobStore.upgrade(old_file) is False
+
+
+def test_a_failed_upgrade_changes_nothing(old_file, monkeypatch):
+    before = old_file.read_bytes()
+    monkeypatch.setattr(store_module, "_V1_COLUMNS", "job_id, no_such_column")
+    with pytest.raises(StoreError, match="could not be upgraded"):
+        JobStore.upgrade(old_file)
+    assert old_file.read_bytes() == before
+
+
+def test_upgrade_refuses_other_files(path, tmp_path):
+    with pytest.raises(StoreError, match="does not exist"):
+        JobStore.upgrade(path)
+    raw(path).execute("CREATE TABLE notes (t TEXT)")
+    with pytest.raises(StoreError, match="not a job runner file"):
+        JobStore.upgrade(path)
+    (tmp_path / "text").write_text("not a database " * 100)
+    with pytest.raises(StoreError, match="could not be upgraded"):
+        JobStore.upgrade(tmp_path / "text")
+
+
 # --- submitting -------------------------------------------------------------
 
 

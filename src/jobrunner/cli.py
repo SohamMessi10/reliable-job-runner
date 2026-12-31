@@ -1,6 +1,7 @@
 """Command line.
 
     jobrunner init jobs.db
+    jobrunner upgrade jobs.db          (a file from an older version)
     jobrunner submit jobs.db summarize_csv '{"input": "data.csv", "output": "summary.json"}' [--key K]
                              [--at 2027-01-31T09:00 | --delay-ms 60000] [--priority 5]
     jobrunner status jobs.db [JOB_ID]
@@ -37,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     init = commands.add_parser("init", help="create a new job file")
     init.add_argument("path")
+
+    upgrade = commands.add_parser("upgrade", help="bring a job file from an older version up to date")
+    upgrade.add_argument("path")
 
     submit = commands.add_parser("submit", help="add a job")
     submit.add_argument("path")
@@ -98,6 +102,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "init":
             JobStore.open(args.path, create=True).close()
             print(f"created {args.path}")
+        elif args.command == "upgrade":
+            changed = JobStore.upgrade(args.path)
+            print(f"upgraded {args.path}" if changed else f"{args.path} is already up to date")
         elif args.command == "submit":
             return _submit(args)
         elif args.command == "status":

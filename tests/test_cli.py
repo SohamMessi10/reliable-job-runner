@@ -23,6 +23,11 @@ def test_init_creates_a_job_file(tmp_path, capsys):
     assert "created" in capsys.readouterr().out
 
 
+def test_upgrade_reports_a_current_file(db, capsys):
+    assert main(["upgrade", str(db)]) == 0
+    assert "already up to date" in capsys.readouterr().out
+
+
 def test_submit_and_status(db, capsys, tmp_path):
     assert main(["submit", str(db), "sleep", '{"seconds": 0}']) == 0
     assert capsys.readouterr().out.strip() == "submitted job 1 (queued)"

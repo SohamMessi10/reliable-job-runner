@@ -82,6 +82,10 @@ CREATE INDEX jobs_leases ON jobs (lease_expires_at) WHERE state = 'running';
 """
 
 
+_V1_COLUMNS = ("job_id, kind, payload, state, attempts, max_attempts, run_after, lease_owner, lease_expires_at, "
+               "result, last_error, idempotency_key, created_at, updated_at")
+
+
 class StoreError(Exception):
     """The database file is missing, not a job runner file, or a write didn't apply."""
 
@@ -113,6 +117,8 @@ class JobStore:
             if exists:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+                if version == 1 and "jobs" in tables:
+                    raise StoreError(f"{path} was made by an older version; run: jobrunner upgrade {path}")
                 if version != SCHEMA_VERSION or "jobs" not in tables:
                     raise StoreError(f"{path} is not a job runner file (schema version {version})")
             else:
@@ -120,10 +126,7 @@ class JobStore:
                 # stored in the file, and it can't be changed inside a transaction.
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("BEGIN IMMEDIATE")
-                for statement in _SCHEMA.split(";"):
-                    if statement.strip():
-                        conn.execute(statement)
-                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                _create_tables(conn)
                 conn.execute("COMMIT")
         except sqlite3.DatabaseError as exc:
             conn.close()
@@ -136,6 +139,38 @@ class JobStore:
                 _remove_database(path)
             raise
         return cls(conn, path)
+
+    @staticmethod
+    def upgrade(path: str | Path) -> bool:
+        """Bring a file from an older version up to date. Returns False if it already was.
+
+        It all happens in one transaction, so an interrupted upgrade leaves the old file intact.
+        """
+        path = Path(path)
+        if not path.is_file():
+            raise StoreError(f"{path} does not exist")
+        conn = _connect(path, mode="rw")
+        try:
+            conn.execute("BEGIN IMMEDIATE")  # before reading the version: two upgrades can't both start
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            has_jobs = conn.execute("SELECT count(*) FROM sqlite_schema WHERE name = 'jobs'").fetchone()[0]
+            if version == SCHEMA_VERSION and has_jobs:
+                return False
+            if version != 1 or not has_jobs:
+                raise StoreError(f"{path} is not a job runner file (schema version {version})")
+            # SQLite can't change a CHECK constraint in place, so copy the rows into a new table.
+            conn.execute("DROP INDEX jobs_runnable")
+            conn.execute("DROP INDEX jobs_leases")
+            conn.execute("ALTER TABLE jobs RENAME TO jobs_v1")
+            _create_tables(conn)
+            conn.execute(f"INSERT INTO jobs ({_V1_COLUMNS}) SELECT {_V1_COLUMNS} FROM jobs_v1")
+            conn.execute("DROP TABLE jobs_v1")
+            conn.execute("COMMIT")
+            return True
+        except sqlite3.DatabaseError as exc:
+            raise StoreError(f"{path} could not be upgraded: {exc}") from None
+        finally:
+            conn.close()  # rolls back whatever wasn't committed
 
     def close(self) -> None:
         self._conn.close()
@@ -278,6 +313,13 @@ class JobStore:
             self._conn.execute("ROLLBACK")
             raise
         self._conn.execute("COMMIT")
+
+
+def _create_tables(conn: sqlite3.Connection) -> None:
+    for statement in _SCHEMA.split(";"):
+        if statement.strip():
+            conn.execute(statement)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def _save(conn: sqlite3.Connection, before: Job, after: Job, now: int) -> None:
