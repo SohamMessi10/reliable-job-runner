@@ -146,7 +146,7 @@ def test_list_filters_by_state_and_limits(client, db):
 
 def test_stats(client):
     post(client, SLEEP)
-    assert client.get("/stats").json() == {"queued": 1, "running": 0, "succeeded": 0, "failed": 0}
+    assert client.get("/stats").json() == {"queued": 1, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
 
 
 def test_status_reflects_the_worker(client, db):

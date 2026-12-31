@@ -71,7 +71,7 @@ INFO job 2 (summarize_csv) attempt 1/5 started
 WARNING job 2 attempt 1 failed (failed): input file missing.csv does not exist
 INFO worker worker-1 stopped after 2 jobs
 $ jobrunner status jobs.db
-queued: 0  running: 0  succeeded: 1  failed: 1
+queued: 0  running: 0  succeeded: 1  failed: 1  cancelled: 0
 $ jobrunner status jobs.db 1
 job 1 (summarize_csv): succeeded, attempt 1 of 5
 result: {"columns": ["id", "city", "amount"], "numeric": {"amount": {"max": "19.99", "min": "-2.00", "sum": "23.00"}, "id": {"max": "3", "min": "1", "sum": "6"}}, "rows": 3}

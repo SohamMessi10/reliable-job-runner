@@ -50,7 +50,7 @@ CREATE TABLE jobs (
     job_id           INTEGER PRIMARY KEY,
     kind             TEXT NOT NULL CHECK (length(kind) > 0 AND kind = trim(kind)),
     payload          TEXT NOT NULL CHECK (json_valid(payload)),
-    state            TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed')),
+    state            TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
     attempts         INTEGER NOT NULL CHECK (attempts >= 0),
     max_attempts     INTEGER NOT NULL CHECK (max_attempts >= 1),
     run_after        INTEGER NOT NULL CHECK (run_after >= 0),
@@ -62,11 +62,13 @@ CREATE TABLE jobs (
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
     priority         INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN {MIN_PRIORITY} AND {MAX_PRIORITY}),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
     CHECK (attempts <= max_attempts),
     -- Only a running job holds a lease, and it has started at least one attempt.
     CHECK ((state = 'running') = (lease_owner IS NOT NULL)),
     CHECK ((state = 'running') = (lease_expires_at IS NOT NULL)),
     CHECK (state <> 'running' OR attempts >= 1),
+    CHECK (state = 'running' OR cancel_requested = 0),
     -- A queued job always has an attempt left, or it would wait forever.
     CHECK (state <> 'queued' OR attempts < max_attempts),
     CHECK (state <> 'failed' OR last_error IS NOT NULL),
@@ -233,6 +235,13 @@ class JobStore:
         return self._apply(job_id, now, lambda job: jobs.fail(job, token, now, error, retryable=retryable,
                                                               policy=policy, rand=rand))
 
+    def cancel(self, job_id: int, now: int) -> Job:
+        """Cancel a queued job, or ask the worker of a running one to stop."""
+        return self._apply(job_id, now, jobs.cancel)
+
+    def stop_cancelled(self, job_id: int, token: int, now: int) -> Job:
+        return self._apply(job_id, now, lambda job: jobs.stop_cancelled(job, token, now))
+
     def recover_expired(self, now: int, policy: RetryPolicy = RetryPolicy(),
                         rand: Callable[[], float] = random.random) -> list[Job]:
         """Return every job whose lease has run out to the queue (or fail it if no attempts are left)."""
@@ -274,10 +283,11 @@ class JobStore:
 def _save(conn: sqlite3.Connection, before: Job, after: Job, now: int) -> None:
     cursor = conn.execute(
         "UPDATE jobs SET state = ?, attempts = ?, run_after = ?, lease_owner = ?, lease_expires_at = ?, "
-        "result = ?, last_error = ?, updated_at = ? "
+        "result = ?, last_error = ?, cancel_requested = ?, updated_at = ? "
         "WHERE job_id = ? AND state = ? AND attempts = ?",
         (after.state.value, after.attempts, after.run_after, after.lease_owner, after.lease_expires_at,
-         None if after.result is None else _to_json(after.result, "result"), after.last_error, now,
+         None if after.result is None else _to_json(after.result, "result"), after.last_error,
+         int(after.cancel_requested), now,
          before.job_id, before.state.value, before.attempts),
     )
     if cursor.rowcount != 1:
@@ -292,6 +302,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         lease_owner=row["lease_owner"], lease_expires_at=row["lease_expires_at"],
         result=None if row["result"] is None else json.loads(row["result"]),
         last_error=row["last_error"], idempotency_key=row["idempotency_key"], priority=row["priority"],
+        cancel_requested=bool(row["cancel_requested"]),
     )
 
 

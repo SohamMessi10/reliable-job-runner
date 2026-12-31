@@ -261,7 +261,7 @@ def test_stop_lets_the_current_job_finish(store, clock):
     worker.handlers = {"echo": handler}
     outcomes = run_with_deadline(worker)
     assert [o.status for o in outcomes] == ["succeeded"]  # finished the current job, didn't start the next
-    assert store.counts() == {"queued": 1, "running": 0, "succeeded": 1, "failed": 0}
+    assert store.counts() == {"queued": 1, "running": 0, "succeeded": 1, "failed": 0, "cancelled": 0}
 
 
 # --- the demo handler -------------------------------------------------------

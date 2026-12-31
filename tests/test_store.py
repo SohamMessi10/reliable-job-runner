@@ -183,6 +183,34 @@ def test_claiming_reads_jobs_in_order_instead_of_sorting_them(store):
     assert "TEMP B-TREE" not in plan
 
 
+def test_a_cancelled_job_is_never_claimed(store):
+    store.submit("k", 1, now=0)
+    store.submit("k", 2, now=0)
+    assert store.cancel(1, now=1).state is State.CANCELLED
+    assert store.claim_next("w", 1, LEASE).job_id == 2
+    assert store.claim_next("w", 1, LEASE) is None
+    assert store.counts()["cancelled"] == 1
+
+
+def test_a_cancel_request_reaches_the_worker_and_survives_its_death(store, path):
+    store.submit("k", {}, now=0, policy=POLICY)
+    job = store.claim_next("w", 0, LEASE)
+    with JobStore.open(path) as client:
+        assert client.cancel(1, now=5).cancel_requested
+    assert store.extend_lease(1, job.token, 10, LEASE).cancel_requested  # how the worker hears of it
+    [recovered] = store.recover_expired(10 + LEASE, POLICY, HALF)  # it never stopped: it died
+    assert recovered == store.get(1) and recovered.state is State.CANCELLED
+
+
+def test_cancelling_an_unknown_or_finished_job_is_refused(store):
+    with pytest.raises(JobNotFound):
+        store.cancel(1, now=0)
+    store.submit("k", {}, now=0)
+    store.complete(1, store.claim_next("w", 0, LEASE).token, 1)
+    with pytest.raises(TransitionError, match="already succeeded"):
+        store.cancel(1, now=2)
+
+
 def test_claim_next_by_kind(store):
     store.submit("email", 1, now=0)
     store.submit("report", 2, now=0)
@@ -255,7 +283,7 @@ def test_list_and_counts(store):
     for i in range(3):
         store.submit("k", i, now=0)
     store.claim_next("w", now=0, lease_ms=LEASE)
-    assert store.counts() == {"queued": 2, "running": 1, "succeeded": 0, "failed": 0}
+    assert store.counts() == {"queued": 2, "running": 1, "succeeded": 0, "failed": 0, "cancelled": 0}
     assert [j.job_id for j in store.list(State.QUEUED)] == [2, 3]
     assert len(store.list()) == 3
 
@@ -275,6 +303,7 @@ def test_list_and_counts(store):
         "payload = 'not json'",
         "kind = ' padded'",
         "priority = 11",
+        "cancel_requested = 1",  # only a running job has a worker to ask
     ],
 )
 def test_schema_rejects_impossible_jobs(store, path, update):
@@ -364,6 +393,8 @@ steps = st.lists(
         st.tuples(st.just("fail"), st.integers(1, 4), st.integers(0, 5), st.booleans()),
         st.tuples(st.just("wait"), st.one_of(st.integers(0, 2_000), st.integers(LEASE, 2 * LEASE))),
         st.tuples(st.just("recover")),
+        st.tuples(st.just("cancel"), st.integers(1, 4)),
+        st.tuples(st.just("stop"), st.integers(1, 4), st.integers(0, 5)),
     ),
     max_size=40,
 )
@@ -387,6 +418,10 @@ def test_random_operations_keep_every_stored_job_valid(tmp_path, ops):
                     store.complete(op[1], op[2], now, "ok")
                 elif op[0] == "fail":
                     store.fail(op[1], op[2], now, "boom", retryable=op[3], policy=POLICY, rand=HALF)
+                elif op[0] == "cancel":
+                    store.cancel(op[1], now)
+                elif op[0] == "stop":
+                    store.stop_cancelled(op[1], op[2], now)
                 elif op[0] == "wait":
                     now += op[1]
                 else:

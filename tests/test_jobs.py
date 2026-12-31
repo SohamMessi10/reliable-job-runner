@@ -7,12 +7,14 @@ from jobrunner import (
     RetryPolicy,
     State,
     TransitionError,
+    cancel,
     check_invariants,
     claim,
     complete,
     expire_lease,
     extend_lease,
     fail,
+    stop_cancelled,
     submit,
 )
 from jobrunner.jobs import MAX_TIME_MS, PRIORITY_HEAD_START_MS
@@ -155,6 +157,58 @@ def test_priorities_outside_the_range_are_refused(bad):
         submit(1, "k", None, 0, POLICY, priority=bad)
 
 
+# --- cancelling -----------------------------------------------------------------------
+
+
+def test_cancelling_a_queued_job_ends_it():
+    job = cancel(new_job())
+    assert job.state is State.CANCELLED
+    with pytest.raises(TransitionError, match="is cancelled, not queued"):
+        claim(job, "w", 0, LEASE)
+
+
+def test_cancelling_a_running_job_asks_its_worker_to_stop():
+    running = claim(new_job(), "w", 0, LEASE)
+    asked = cancel(running)
+    assert (asked.state, asked.cancel_requested) == (State.RUNNING, True)
+    assert asked.lease_expires_at == running.lease_expires_at  # the worker still holds it
+    stopped = stop_cancelled(asked, asked.token, 5)
+    assert (stopped.state, stopped.lease_owner, stopped.cancel_requested) == (State.CANCELLED, None, False)
+    check_invariants(stopped)
+
+
+def test_work_that_finishes_before_noticing_the_cancel_still_counts():
+    done = complete(cancel(claim(new_job(), "w", 0, LEASE)), 1, 5, "result")
+    assert (done.state, done.result, done.cancel_requested) == (State.SUCCEEDED, "result", False)
+    check_invariants(done)
+
+
+def test_a_cancelled_job_is_not_retried():
+    asked = cancel(claim(new_job(), "w", 0, LEASE))
+    for ended in (
+        fail(asked, 1, 5, "timeout", retryable=True, policy=POLICY, rand=HALF),
+        expire_lease(asked, LEASE, POLICY, HALF),  # its worker died before it could stop
+    ):
+        assert ended.state is State.CANCELLED and ended.last_error
+        check_invariants(ended)
+
+
+def test_a_failure_that_was_final_anyway_is_still_a_failure():
+    asked = cancel(claim(new_job(), "w", 0, LEASE))
+    assert fail(asked, 1, 5, "bad input", retryable=False).state is State.FAILED
+
+
+def test_cancelling_twice_is_harmless():
+    queued, running = new_job(), claim(new_job(), "w", 0, LEASE)
+    for job in (queued, running):
+        assert cancel(cancel(job)) == cancel(job)
+
+
+def test_a_worker_cannot_stop_for_a_cancel_nobody_asked_for():
+    with pytest.raises(TransitionError, match="nobody asked"):
+        stop_cancelled(claim(new_job(), "w", 0, LEASE), 1, 5)
+
+
 # --- leases and fencing -------------------------------------------------------------
 
 
@@ -201,16 +255,26 @@ def test_extending_a_lease_keeps_the_job():
         extend_lease(job, 99, 26_000, LEASE)
 
 
-@pytest.mark.parametrize("terminal", ["succeeded", "failed"])
+@pytest.mark.parametrize("terminal", ["succeeded", "failed", "cancelled"])
 def test_terminal_jobs_never_change(terminal):
     job = claim(new_job(), "w", 0, LEASE)
-    job = complete(job, 1, 1) if terminal == "succeeded" else fail(job, 1, 1, "bad input", retryable=False)
+    if terminal == "succeeded":
+        job = complete(job, 1, 1)
+    elif terminal == "failed":
+        job = fail(job, 1, 1, "bad input", retryable=False)
+    else:
+        job = stop_cancelled(cancel(job), 1, 1)
+        assert cancel(job) == job
+    if terminal != "cancelled":
+        with pytest.raises(TransitionError, match=f"already {terminal}"):
+            cancel(job)
     for attempt in (
         lambda: claim(job, "w", 10**9, LEASE),
         lambda: complete(job, 1, 2),
         lambda: fail(job, 1, 2, "x", retryable=True),
         lambda: expire_lease(job, 10**9),
         lambda: extend_lease(job, 1, 2, LEASE),
+        lambda: stop_cancelled(job, 1, 2),
     ):
         with pytest.raises(TransitionError):
             attempt()
@@ -270,6 +334,7 @@ class JobLifecycle(RuleBasedStateMachine):
         self.job = submit(1, "k", None, 0, POLICY)
         self.tokens_seen: list[int] = []  # every token ever handed out, including stale ones
         self.finished = None
+        self.cancelled = False
 
     def attempt(self, action):
         before = self.job
@@ -315,6 +380,22 @@ class JobLifecycle(RuleBasedStateMachine):
     def try_extend(self, data):
         token = data.draw(st.sampled_from(self.tokens_seen))
         self.attempt(lambda: extend_lease(self.job, token, self.now, LEASE))
+
+    @rule()
+    def try_cancel(self):
+        self.attempt(lambda: cancel(self.job))
+        self.cancelled = self.cancelled or not self.job.state.terminal or self.job.state is State.CANCELLED
+
+    @precondition(lambda self: self.tokens_seen)
+    @rule(data=st.data())
+    def try_stop(self, data):
+        token = data.draw(st.sampled_from(self.tokens_seen))
+        self.attempt(lambda: stop_cancelled(self.job, token, self.now))
+
+    @invariant()
+    def a_cancelled_job_never_starts_again(self):
+        if self.cancelled:
+            assert self.job.state is not State.QUEUED
 
     @invariant()
     def lifecycle_rules_hold(self):

@@ -5,12 +5,14 @@ from jobrunner.jobs import (
     RetryPolicy,
     State,
     TransitionError,
+    cancel,
     check_invariants,
     claim,
     complete,
     expire_lease,
     extend_lease,
     fail,
+    stop_cancelled,
     submit,
 )
 from jobrunner.store import SCHEMA_VERSION, IdempotencyConflict, JobNotFound, JobStore, StoreError
@@ -31,12 +33,14 @@ __all__ = [
     "RetryPolicy",
     "State",
     "TransitionError",
+    "cancel",
     "check_invariants",
     "claim",
     "complete",
     "expire_lease",
     "extend_lease",
     "fail",
+    "stop_cancelled",
     "submit",
 ]
 __version__ = "0.1.0"

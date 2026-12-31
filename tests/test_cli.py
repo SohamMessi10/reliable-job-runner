@@ -27,7 +27,7 @@ def test_submit_and_status(db, capsys, tmp_path):
     assert main(["submit", str(db), "sleep", '{"seconds": 0}']) == 0
     assert capsys.readouterr().out.strip() == "submitted job 1 (queued)"
     assert main(["status", str(db)]) == 0
-    assert capsys.readouterr().out.strip() == "queued: 1  running: 0  succeeded: 0  failed: 0"
+    assert capsys.readouterr().out.strip() == "queued: 1  running: 0  succeeded: 0  failed: 0  cancelled: 0"
     assert main(["status", str(db), "1"]) == 0
     assert capsys.readouterr().out.strip() == "job 1 (sleep): queued, attempt 0 of 5"
 

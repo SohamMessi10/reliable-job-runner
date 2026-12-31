@@ -10,6 +10,14 @@ TransitionError and leaves the job exactly as it was.
       ▲                  │
       └── retry ◄── fail / lease expired ──► failed (no attempts left, or permanent)
 
+    queued ──cancel──► cancelled
+    running ──cancel──► still running, with cancel_requested set, until the worker stops
+
+Cancelling a running job can only be a request: the handler is code in another process, and
+the job is over when that worker says so (or is lost). It ends as cancelled when the worker
+stops for it, or when the attempt would otherwise have been retried. If the handler finishes
+first, the work was done, so the job succeeded.
+
 Each claim increments `attempts`, and that number is the fencing token: a
 worker must present it to complete, fail, or extend the job, so a worker whose
 lease already expired can't overwrite a newer attempt.
@@ -35,10 +43,11 @@ class State(str, Enum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
     @property
     def terminal(self) -> bool:
-        return self in (State.SUCCEEDED, State.FAILED)
+        return self in (State.SUCCEEDED, State.FAILED, State.CANCELLED)
 
 
 class TransitionError(Exception):
@@ -94,6 +103,7 @@ class Job:
     last_error: str | None = None
     idempotency_key: str | None = None
     priority: int = 0
+    cancel_requested: bool = False  # only while running
 
     @property
     def token(self) -> int:
@@ -153,7 +163,27 @@ def complete(job: Job, token: int, now: int, result: Any = None) -> Job:
     _check_time(now)
     _check_owner(job, token, now)
     return replace(job, state=State.SUCCEEDED, lease_owner=None, lease_expires_at=None,
-                   result=result, last_error=None)
+                   result=result, last_error=None, cancel_requested=False)
+
+
+def cancel(job: Job) -> Job:
+    """Cancel a queued job, or ask the worker of a running one to stop. Asking twice is harmless."""
+    if job.state is State.QUEUED:
+        return replace(job, state=State.CANCELLED)
+    if job.state is State.RUNNING:
+        return replace(job, cancel_requested=True)
+    if job.state is State.CANCELLED:
+        return job
+    raise TransitionError(f"job {job.job_id} already {job.state.value}")
+
+
+def stop_cancelled(job: Job, token: int, now: int) -> Job:
+    """The worker stopped this attempt because the job was cancelled."""
+    _check_time(now)
+    _check_owner(job, token, now)
+    if not job.cancel_requested:
+        raise TransitionError(f"nobody asked to cancel job {job.job_id}")
+    return replace(job, state=State.CANCELLED, lease_owner=None, lease_expires_at=None, cancel_requested=False)
 
 
 def fail(job: Job, token: int, now: int, error: str, *, retryable: bool, policy: RetryPolicy = RetryPolicy(),
@@ -183,6 +213,7 @@ def check_invariants(job: Job) -> None:
     running = job.state is State.RUNNING
     assert (job.lease_owner is not None) == running, "only a running job has a lease owner"
     assert (job.lease_expires_at is not None) == running, "only a running job has a lease expiry"
+    assert running or not job.cancel_requested, "only a running job can have a cancel request waiting"
     if running:
         assert job.attempts >= 1, "a running job has started at least one attempt"
     if job.state is State.QUEUED:
@@ -199,8 +230,10 @@ def check_invariants(job: Job) -> None:
 
 def _after_failure(job: Job, now: int, error: str, retryable: bool, policy: RetryPolicy,
                    rand: Callable[[], float]) -> Job:
-    released = replace(job, lease_owner=None, lease_expires_at=None, last_error=error)
+    released = replace(job, lease_owner=None, lease_expires_at=None, last_error=error, cancel_requested=False)
     if retryable and job.attempts < job.max_attempts:
+        if job.cancel_requested:  # in place of the retry
+            return replace(released, state=State.CANCELLED)
         return replace(released, state=State.QUEUED, run_after=now + policy.backoff(job.attempts, rand))
     return replace(released, state=State.FAILED)
 
