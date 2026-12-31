@@ -71,6 +71,14 @@ def test_submit_refuses_impossible_schedules(db, extra):
         assert store.counts()["queued"] == 0
 
 
+def test_submit_with_a_priority(db, capsys):
+    assert main(["submit", str(db), "sleep", "{}", "--priority", "-3"]) == 0
+    main(["status", str(db), "1"])
+    assert "priority: -3" in capsys.readouterr().out
+    assert main(["submit", str(db), "sleep", "{}", "--priority", "11"]) == 2
+    assert "priority must be" in capsys.readouterr().err
+
+
 def test_submit_rejects_bad_json_and_unknown_kinds(db, capsys):
     assert main(["submit", str(db), "sleep", "{seconds: 0}"]) == 2
     assert "not valid JSON" in capsys.readouterr().err

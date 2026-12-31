@@ -40,7 +40,7 @@ def test_submit_creates_a_queued_job(client):
     assert response.json() == {
         "job_id": 1, "kind": "sleep", "state": "queued", "attempts": 0, "max_attempts": 2,
         "run_after_ms": NOW, "lease_owner": None, "lease_expires_at_ms": None,
-        "payload": {"seconds": 0}, "result": None, "last_error": None, "idempotency_key": None,
+        "payload": {"seconds": 0}, "result": None, "last_error": None, "idempotency_key": None, "priority": 0,
     }
 
 
@@ -68,6 +68,13 @@ def test_a_job_can_be_scheduled(client):
     assert post(client, SLEEP | {"run_at_ms": 5}).json()["run_after_ms"] == NOW  # the past means now
 
 
+def test_a_job_can_be_urgent(client, db):
+    post(client, SLEEP)
+    assert post(client, SLEEP | {"priority": 10}).json()["priority"] == 10
+    with JobStore.open(db) as store:
+        assert store.claim_next("w", now=NOW, lease_ms=30_000).job_id == 2
+
+
 def test_requests_without_a_key_are_independent(client):
     post(client, SLEEP)
     post(client, SLEEP)
@@ -84,6 +91,8 @@ def test_requests_without_a_key_are_independent(client):
         ({"kind": "sleep", "max_attempts": 0}, "greater than or equal to 1"),
         ({"kind": "sleep", "max_attempts": 21}, "less than or equal to 20"),
         ({"kind": "sleep", "max_attempts": "3"}, "valid integer"),
+        ({"kind": "sleep", "priority": 11}, "less than or equal to 10"),
+        ({"kind": "sleep", "priority": 1.0}, "valid integer"),
         ({"kind": "sleep", "run_at_ms": -1}, "greater than or equal to 0"),
         ({"kind": "sleep", "run_at_ms": 10**18}, "less than or equal to"),
     ],

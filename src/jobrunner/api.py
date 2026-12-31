@@ -1,6 +1,6 @@
 """HTTP API: submit jobs and check on them.
 
-    POST /jobs            {"kind": ..., "payload": ..., "max_attempts": 3, "run_at_ms": ...}
+    POST /jobs            {"kind": ..., "payload": ..., "max_attempts": 3, "run_at_ms": ..., "priority": 0}
                           optional header Idempotency-Key: <client-chosen id>
                           201 created · 200 replay of an earlier identical request · 409 key reused
                           for a different request · 413 body too large · 422 invalid
@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from jobrunner.handlers import HANDLERS
-from jobrunner.jobs import MAX_TIME_MS, Job, RetryPolicy, State
+from jobrunner.jobs import MAX_PRIORITY, MAX_TIME_MS, MIN_PRIORITY, Job, RetryPolicy, State
 from jobrunner.store import IdempotencyConflict, JobNotFound, JobStore, StoreError
 from jobrunner.worker import system_clock_ms
 
@@ -44,6 +44,8 @@ class SubmitJob(BaseModel):
     max_attempts: int = Field(default=RetryPolicy().max_attempts, ge=1, le=20, strict=True)
     run_at_ms: int | None = Field(default=None, ge=0, le=MAX_TIME_MS, strict=True,
                                   description="Run no earlier than this. A time in the past means now.")
+    priority: int = Field(default=0, ge=MIN_PRIORITY, le=MAX_PRIORITY, strict=True,
+                          description="Higher goes first. Each point counts as a minute of waiting.")
 
 
 def job_json(job: Job) -> dict:
@@ -60,6 +62,7 @@ def job_json(job: Job) -> dict:
         "result": job.result,
         "last_error": job.last_error,
         "idempotency_key": job.idempotency_key,
+        "priority": job.priority,
     }
 
 
@@ -117,7 +120,8 @@ def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_m
             with open_store(request) as store:
                 job, created = store.submit(body.kind, body.payload, clock(),
                                             policy=RetryPolicy(max_attempts=body.max_attempts),
-                                            idempotency_key=idempotency_key, run_at=body.run_at_ms)
+                                            idempotency_key=idempotency_key, run_at=body.run_at_ms,
+                                            priority=body.priority)
         except IdempotencyConflict as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:

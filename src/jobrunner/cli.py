@@ -2,7 +2,7 @@
 
     jobrunner init jobs.db
     jobrunner submit jobs.db summarize_csv '{"input": "data.csv", "output": "summary.json"}' [--key K]
-                             [--at 2027-01-31T09:00 | --delay-ms 60000]
+                             [--at 2027-01-31T09:00 | --delay-ms 60000] [--priority 5]
     jobrunner status jobs.db [JOB_ID]
     jobrunner worker jobs.db [--id worker-1] [--lease-ms 30000] [--max-jobs N]
     jobrunner serve jobs.db [--port 8000]
@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from jobrunner.handlers import HANDLERS
-from jobrunner.jobs import Job, RetryPolicy, State
+from jobrunner.jobs import MAX_PRIORITY, MIN_PRIORITY, Job, RetryPolicy, State
 from jobrunner.store import IdempotencyConflict, JobNotFound, JobStore, StoreError
 from jobrunner.worker import Worker, system_clock_ms
 
@@ -43,6 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("payload", help="the job's input, as JSON")
     submit.add_argument("--key", help="idempotency key: submitting again with the same key won't add a second job")
     submit.add_argument("--max-attempts", type=int, default=RetryPolicy().max_attempts)
+    submit.add_argument("--priority", type=int, default=0,
+                        help=f"{MIN_PRIORITY} to {MAX_PRIORITY} (default 0); each point counts as a minute of waiting")
     when = submit.add_mutually_exclusive_group()
     when.add_argument("--at", type=_time, metavar="TIME",
                       help="run no earlier than this, such as 2027-01-31T09:00 (this computer's time zone "
@@ -120,7 +122,7 @@ def _submit(args: argparse.Namespace) -> int:
         try:
             job, created = store.submit(args.kind, payload, now,
                                         policy=RetryPolicy(max_attempts=args.max_attempts),
-                                        idempotency_key=args.key, run_at=run_at)
+                                        idempotency_key=args.key, run_at=run_at, priority=args.priority)
         except (IdempotencyConflict, ValueError) as exc:
             print(f"jobrunner: error: {exc}", file=sys.stderr)
             return 2
@@ -146,6 +148,8 @@ def _status(args: argparse.Namespace) -> int:
     print(f"job {job.job_id} ({job.kind}): {job.state.value}, attempt {job.attempts} of {job.max_attempts}")
     if _waiting(job, system_clock_ms()):
         print(f"not before: {_show_time(job.run_after)}")
+    if job.priority:
+        print(f"priority: {job.priority}")
     if job.result is not None:
         print(f"result: {json.dumps(job.result)}")
     if job.last_error:
