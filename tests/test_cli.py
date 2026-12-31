@@ -40,6 +40,37 @@ def test_submit_with_a_key_twice(db, capsys):
     assert "already used" in capsys.readouterr().err
 
 
+def test_submit_for_later_shows_when(db, capsys):
+    assert main(["submit", str(db), "sleep", "{}", "--at", "2099-01-31T09:00+00:00"]) == 0
+    assert "submitted job 1 (queued, not before 2099-01-31 " in capsys.readouterr().out
+    with JobStore.open(db) as store:
+        assert store.get(1).run_after == 4_073_533_200_000
+        assert store.claim_next("w", now=4_073_533_199_999, lease_ms=1) is None
+    main(["status", str(db), "1"])
+    assert "not before: 2099-01-31 " in capsys.readouterr().out
+
+
+def test_submit_with_a_delay_counts_from_now(db):
+    before = time.time_ns() // 1_000_000
+    assert main(["submit", str(db), "sleep", "{}", "--delay-ms", "60000"]) == 0
+    after = time.time_ns() // 1_000_000
+    with JobStore.open(db) as store:
+        assert before + 60_000 <= store.get(1).run_after <= after + 60_000
+
+
+@pytest.mark.parametrize(
+    "extra", [["--at", "soon"], ["--delay-ms", "-1"], ["--at", "2099-01-01T00:00", "--delay-ms", "5"]]
+)
+def test_submit_refuses_impossible_schedules(db, extra):
+    try:
+        code = main(["submit", str(db), "sleep", "{}", *extra])
+    except SystemExit as exc:  # argparse reports its own errors this way
+        code = exc.code
+    assert code == 2
+    with JobStore.open(db) as store:
+        assert store.counts()["queued"] == 0
+
+
 def test_submit_rejects_bad_json_and_unknown_kinds(db, capsys):
     assert main(["submit", str(db), "sleep", "{seconds: 0}"]) == 2
     assert "not valid JSON" in capsys.readouterr().err

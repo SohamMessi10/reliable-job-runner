@@ -1,6 +1,6 @@
 """HTTP API: submit jobs and check on them.
 
-    POST /jobs            {"kind": ..., "payload": ..., "max_attempts": 3}
+    POST /jobs            {"kind": ..., "payload": ..., "max_attempts": 3, "run_at_ms": ...}
                           optional header Idempotency-Key: <client-chosen id>
                           201 created · 200 replay of an earlier identical request · 409 key reused
                           for a different request · 413 body too large · 422 invalid
@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from jobrunner.handlers import HANDLERS
-from jobrunner.jobs import Job, RetryPolicy, State
+from jobrunner.jobs import MAX_TIME_MS, Job, RetryPolicy, State
 from jobrunner.store import IdempotencyConflict, JobNotFound, JobStore, StoreError
 from jobrunner.worker import system_clock_ms
 
@@ -42,6 +42,8 @@ class SubmitJob(BaseModel):
     kind: str = Field(min_length=1, max_length=100)
     payload: Any = None
     max_attempts: int = Field(default=RetryPolicy().max_attempts, ge=1, le=20, strict=True)
+    run_at_ms: int | None = Field(default=None, ge=0, le=MAX_TIME_MS, strict=True,
+                                  description="Run no earlier than this. A time in the past means now.")
 
 
 def job_json(job: Job) -> dict:
@@ -115,7 +117,7 @@ def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_m
             with open_store(request) as store:
                 job, created = store.submit(body.kind, body.payload, clock(),
                                             policy=RetryPolicy(max_attempts=body.max_attempts),
-                                            idempotency_key=idempotency_key)
+                                            idempotency_key=idempotency_key, run_at=body.run_at_ms)
         except IdempotencyConflict as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:

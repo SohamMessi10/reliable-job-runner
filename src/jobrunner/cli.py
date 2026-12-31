@@ -2,6 +2,7 @@
 
     jobrunner init jobs.db
     jobrunner submit jobs.db summarize_csv '{"input": "data.csv", "output": "summary.json"}' [--key K]
+                             [--at 2027-01-31T09:00 | --delay-ms 60000]
     jobrunner status jobs.db [JOB_ID]
     jobrunner worker jobs.db [--id worker-1] [--lease-ms 30000] [--max-jobs N]
     jobrunner serve jobs.db [--port 8000]
@@ -19,9 +20,10 @@ import logging
 import signal
 import sys
 from collections.abc import Sequence
+from datetime import datetime
 
 from jobrunner.handlers import HANDLERS
-from jobrunner.jobs import RetryPolicy
+from jobrunner.jobs import Job, RetryPolicy, State
 from jobrunner.store import IdempotencyConflict, JobNotFound, JobStore, StoreError
 from jobrunner.worker import Worker, system_clock_ms
 
@@ -41,6 +43,11 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("payload", help="the job's input, as JSON")
     submit.add_argument("--key", help="idempotency key: submitting again with the same key won't add a second job")
     submit.add_argument("--max-attempts", type=int, default=RetryPolicy().max_attempts)
+    when = submit.add_mutually_exclusive_group()
+    when.add_argument("--at", type=_time, metavar="TIME",
+                      help="run no earlier than this, such as 2027-01-31T09:00 (this computer's time zone "
+                           "unless the time names one)")
+    when.add_argument("--delay-ms", type=int, help="run no earlier than this many milliseconds from now")
 
     status = commands.add_parser("status", help="show counts, or one job")
     status.add_argument("path")
@@ -63,6 +70,19 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1", choices=LOOPBACK,
                        help="only this computer can connect; the API has no logins")
     return parser
+
+
+def _time(text: str) -> int:
+    """An ISO 8601 time as milliseconds since the epoch."""
+    try:
+        moment = datetime.fromisoformat(text)
+        return round(moment.timestamp() * 1000)  # no time zone given: this computer's
+    except (ValueError, OverflowError, OSError):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a time like 2027-01-31T09:00") from None
+
+
+def _show_time(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000).astimezone().isoformat(sep=" ", timespec="seconds")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -91,16 +111,26 @@ def _submit(args: argparse.Namespace) -> int:
     except json.JSONDecodeError as exc:
         print(f"jobrunner: error: payload is not valid JSON: {exc}", file=sys.stderr)
         return 2
+    now = system_clock_ms()
+    if args.delay_ms is not None and args.delay_ms < 0:
+        print("jobrunner: error: --delay-ms must not be negative", file=sys.stderr)
+        return 2
+    run_at = args.at if args.delay_ms is None else now + args.delay_ms
     with JobStore.open(args.path) as store:
         try:
-            job, created = store.submit(args.kind, payload, system_clock_ms(),
+            job, created = store.submit(args.kind, payload, now,
                                         policy=RetryPolicy(max_attempts=args.max_attempts),
-                                        idempotency_key=args.key)
+                                        idempotency_key=args.key, run_at=run_at)
         except (IdempotencyConflict, ValueError) as exc:
             print(f"jobrunner: error: {exc}", file=sys.stderr)
             return 2
-    print(f"{'submitted' if created else 'already submitted'} job {job.job_id} ({job.state.value})")
+    later = f", not before {_show_time(job.run_after)}" if _waiting(job, now) else ""
+    print(f"{'submitted' if created else 'already submitted'} job {job.job_id} ({job.state.value}{later})")
     return 0
+
+
+def _waiting(job: Job, now: int) -> bool:
+    return job.state is State.QUEUED and job.run_after > now
 
 
 def _status(args: argparse.Namespace) -> int:
@@ -114,6 +144,8 @@ def _status(args: argparse.Namespace) -> int:
             print(f"jobrunner: error: {exc.args[0]}", file=sys.stderr)
             return 1
     print(f"job {job.job_id} ({job.kind}): {job.state.value}, attempt {job.attempts} of {job.max_attempts}")
+    if _waiting(job, system_clock_ms()):
+        print(f"not before: {_show_time(job.run_after)}")
     if job.result is not None:
         print(f"result: {json.dumps(job.result)}")
     if job.last_error:

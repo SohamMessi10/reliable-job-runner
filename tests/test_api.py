@@ -62,6 +62,12 @@ def test_reused_key_with_a_different_request_is_a_conflict(client):
     assert client.get("/stats").json()["queued"] == 1
 
 
+def test_a_job_can_be_scheduled(client):
+    response = post(client, SLEEP | {"run_at_ms": NOW + 60_000})
+    assert (response.status_code, response.json()["run_after_ms"]) == (201, NOW + 60_000)
+    assert post(client, SLEEP | {"run_at_ms": 5}).json()["run_after_ms"] == NOW  # the past means now
+
+
 def test_requests_without_a_key_are_independent(client):
     post(client, SLEEP)
     post(client, SLEEP)
@@ -78,6 +84,8 @@ def test_requests_without_a_key_are_independent(client):
         ({"kind": "sleep", "max_attempts": 0}, "greater than or equal to 1"),
         ({"kind": "sleep", "max_attempts": 21}, "less than or equal to 20"),
         ({"kind": "sleep", "max_attempts": "3"}, "valid integer"),
+        ({"kind": "sleep", "run_at_ms": -1}, "greater than or equal to 0"),
+        ({"kind": "sleep", "run_at_ms": 10**18}, "less than or equal to"),
     ],
 )
 def test_invalid_submissions_are_422(client, body, detail):
