@@ -4,6 +4,7 @@
     jobrunner submit jobs.db summarize_csv '{"input": "data.csv", "output": "summary.json"}' [--key K]
                              [--at 2027-01-31T09:00 | --delay-ms 60000] [--priority 5]
     jobrunner status jobs.db [JOB_ID]
+    jobrunner cancel jobs.db JOB_ID
     jobrunner worker jobs.db [--id worker-1] [--lease-ms 30000] [--max-jobs N]
     jobrunner serve jobs.db [--port 8000]
 
@@ -23,7 +24,7 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from jobrunner.handlers import HANDLERS
-from jobrunner.jobs import MAX_PRIORITY, MIN_PRIORITY, Job, RetryPolicy, State
+from jobrunner.jobs import MAX_PRIORITY, MIN_PRIORITY, Job, RetryPolicy, State, TransitionError
 from jobrunner.store import IdempotencyConflict, JobNotFound, JobStore, StoreError
 from jobrunner.worker import Worker, system_clock_ms
 
@@ -54,6 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="show counts, or one job")
     status.add_argument("path")
     status.add_argument("job_id", nargs="?", type=int)
+
+    cancel = commands.add_parser("cancel", help="cancel a job, or ask its worker to stop")
+    cancel.add_argument("path")
+    cancel.add_argument("job_id", type=int)
 
     worker = commands.add_parser("worker", help="run jobs until stopped")
     worker.add_argument("path")
@@ -97,6 +102,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _submit(args)
         elif args.command == "status":
             return _status(args)
+        elif args.command == "cancel":
+            return _cancel(args)
         elif args.command == "worker":
             return _worker(args)
         else:
@@ -148,12 +155,28 @@ def _status(args: argparse.Namespace) -> int:
     print(f"job {job.job_id} ({job.kind}): {job.state.value}, attempt {job.attempts} of {job.max_attempts}")
     if _waiting(job, system_clock_ms()):
         print(f"not before: {_show_time(job.run_after)}")
+    if job.cancel_requested:
+        print("cancel requested")
     if job.priority:
         print(f"priority: {job.priority}")
     if job.result is not None:
         print(f"result: {json.dumps(job.result)}")
     if job.last_error:
         print(f"last error: {job.last_error}")
+    return 0
+
+
+def _cancel(args: argparse.Namespace) -> int:
+    with JobStore.open(args.path) as store:
+        try:
+            job = store.cancel(args.job_id, system_clock_ms())
+        except (JobNotFound, TransitionError) as exc:
+            print(f"jobrunner: error: {exc.args[0]}", file=sys.stderr)
+            return 1
+    if job.cancel_requested:
+        print(f"asked {job.lease_owner} to stop job {job.job_id}; it stops at its next heartbeat")
+    else:
+        print(f"cancelled job {job.job_id}")
     return 0
 
 

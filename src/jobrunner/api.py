@@ -5,6 +5,9 @@
                           201 created · 200 replay of an earlier identical request · 409 key reused
                           for a different request · 413 body too large · 422 invalid
     GET  /jobs/{id}       one job (404 if unknown)
+    POST /jobs/{id}/cancel
+                          200 cancelled · 202 its worker was asked to stop · 404 unknown
+                          409 already finished
     GET  /jobs?state=     recent jobs, optionally filtered by state
     GET  /stats           how many jobs are in each state
 
@@ -26,7 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from jobrunner.handlers import HANDLERS
-from jobrunner.jobs import MAX_PRIORITY, MAX_TIME_MS, MIN_PRIORITY, Job, RetryPolicy, State
+from jobrunner.jobs import MAX_PRIORITY, MAX_TIME_MS, MIN_PRIORITY, Job, RetryPolicy, State, TransitionError
 from jobrunner.store import IdempotencyConflict, JobNotFound, JobStore, StoreError
 from jobrunner.worker import system_clock_ms
 
@@ -63,6 +66,7 @@ def job_json(job: Job) -> dict:
         "last_error": job.last_error,
         "idempotency_key": job.idempotency_key,
         "priority": job.priority,
+        "cancel_requested": job.cancel_requested,
     }
 
 
@@ -139,6 +143,19 @@ def create_app(db_path: str | Path, *, clock: Callable[[], int] = system_clock_m
                 return job_json(store.get(job_id))
         except JobNotFound:
             raise HTTPException(404, f"there is no job {job_id}") from None
+
+    @app.post("/jobs/{job_id}/cancel")
+    def cancel_job(job_id: int, request: Request, response: Response) -> dict:
+        try:
+            with open_store(request) as store:
+                job = store.cancel(job_id, clock())
+        except JobNotFound:
+            raise HTTPException(404, f"there is no job {job_id}") from None
+        except TransitionError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if job.cancel_requested:
+            response.status_code = 202  # accepted: the worker still has to stop
+        return job_json(job)
 
     @app.get("/jobs")
     def list_jobs(request: Request, state: State | None = None,

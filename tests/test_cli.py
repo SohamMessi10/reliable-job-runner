@@ -87,6 +87,22 @@ def test_submit_rejects_bad_json_and_unknown_kinds(db, capsys):
     assert exc.value.code == 2
 
 
+def test_cancel(db, capsys):
+    main(["submit", str(db), "sleep", "{}"])
+    main(["submit", str(db), "sleep", "{}"])
+    with JobStore.open(db) as store:
+        store.claim_next("worker-7", now=time.time_ns() // 1_000_000, lease_ms=30_000)
+    capsys.readouterr()
+    assert main(["cancel", str(db), "2"]) == 0
+    assert capsys.readouterr().out.strip() == "cancelled job 2"
+    assert main(["cancel", str(db), "1"]) == 0
+    assert "asked worker-7 to stop job 1" in capsys.readouterr().out
+    main(["status", str(db), "1"])
+    assert "cancel requested" in capsys.readouterr().out
+    assert main(["cancel", str(db), "9"]) == 1
+    assert "there is no job 9" in capsys.readouterr().err
+
+
 def test_status_of_a_missing_job(db, capsys):
     assert main(["status", str(db), "7"]) == 1
     assert "there is no job 7" in capsys.readouterr().err
