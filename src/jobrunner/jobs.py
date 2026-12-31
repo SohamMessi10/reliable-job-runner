@@ -23,6 +23,7 @@ from enum import Enum
 from typing import Any, Callable
 
 MAX_ERROR_LENGTH = 2_000
+MAX_TIME_MS = 253_402_300_799_999  # the end of the year 9999
 
 
 class State(str, Enum):
@@ -96,15 +97,19 @@ class Job:
 
 
 def submit(job_id: int, kind: str, payload: Any, now: int, policy: RetryPolicy = RetryPolicy(),
-           idempotency_key: str | None = None) -> Job:
-    """A new job, ready to run immediately."""
+           idempotency_key: str | None = None, run_at: int | None = None) -> Job:
+    """A new job, ready to run immediately, or from `run_at` on. A time in the past means now."""
     if not isinstance(kind, str) or not kind.strip() or kind != kind.strip():
         raise ValueError(f"job kind must be non-empty text without surrounding spaces, got {kind!r}")
     if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
         raise ValueError("idempotency key must be non-empty text when given")
     _check_time(now)
+    if run_at is not None:
+        _check_time(run_at)
+        if run_at > MAX_TIME_MS:
+            raise ValueError(f"run_at is after the year 9999: {run_at}")
     return Job(job_id, kind, payload, State.QUEUED, attempts=0, max_attempts=policy.max_attempts,
-               run_after=now, idempotency_key=idempotency_key)
+               run_after=now if run_at is None else max(now, run_at), idempotency_key=idempotency_key)
 
 
 def claim(job: Job, worker: str, now: int, lease_ms: int) -> Job:

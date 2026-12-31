@@ -15,6 +15,7 @@ from jobrunner import (
     fail,
     submit,
 )
+from jobrunner.jobs import MAX_TIME_MS
 
 POLICY = RetryPolicy(max_attempts=3, base_delay_ms=1_000, max_delay_ms=10_000)
 HALF = lambda: 0.5  # deterministic "random" for backoff  # noqa: E731
@@ -115,6 +116,27 @@ def test_long_errors_are_truncated_and_empty_ones_named():
     long_error = fail(job, 1, 1, "x" * 5_000, retryable=False)
     assert len(long_error.last_error) == 2_000 and long_error.last_error.endswith("…")
     assert fail(job, 1, 1, "   ", retryable=False).last_error == "unknown error"
+
+
+# --- scheduling -----------------------------------------------------------------------
+
+
+def test_a_scheduled_job_cannot_run_early():
+    job = submit(1, "k", None, 1_000, POLICY, run_at=5_000)
+    with pytest.raises(TransitionError, match="can't run until 5000"):
+        claim(job, "w", 4_999, LEASE)
+    assert claim(job, "w", 5_000, LEASE).attempts == 1
+
+
+def test_a_time_in_the_past_means_now():
+    # Otherwise the job would look as if it had been waiting since then, and jump the queue.
+    assert submit(1, "k", None, 1_000, POLICY, run_at=10).run_after == 1_000
+
+
+@pytest.mark.parametrize("bad", [-1, 1.5, True, "tomorrow", MAX_TIME_MS + 1])
+def test_impossible_schedules_are_refused(bad):
+    with pytest.raises(ValueError):
+        submit(1, "k", None, 0, POLICY, run_at=bad)
 
 
 # --- leases and fencing -------------------------------------------------------------

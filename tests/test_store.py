@@ -135,6 +135,21 @@ def test_claim_next_skips_jobs_that_are_not_due(store):
     assert store.claim_next("w", now=5_000, lease_ms=LEASE).payload == "future"
 
 
+def test_a_job_scheduled_for_later_waits_and_survives_reopening(store, path):
+    store.submit("k", "later", now=0, run_at=5_000)
+    store.submit("k", "now", now=1)
+    with JobStore.open(path) as reopened:
+        assert reopened.claim_next("w", now=4_999, lease_ms=LEASE).payload == "now"
+        assert reopened.claim_next("w", now=4_999, lease_ms=LEASE) is None
+        assert reopened.claim_next("w", now=5_000, lease_ms=LEASE).payload == "later"
+
+
+def test_resubmitting_with_a_key_keeps_the_original_schedule(store):
+    store.submit("k", {}, now=0, run_at=5_000, idempotency_key="x")
+    again, created = store.submit("k", {}, now=10, run_at=5_010, idempotency_key="x")
+    assert not created and again.run_after == 5_000
+
+
 def test_claim_next_by_kind(store):
     store.submit("email", 1, now=0)
     store.submit("report", 2, now=0)

@@ -134,12 +134,13 @@ class JobStore:
     # --- submitting -----------------------------------------------------------
 
     def submit(self, kind: str, payload: Any, now: int, *, policy: RetryPolicy = RetryPolicy(),
-               idempotency_key: str | None = None) -> tuple[Job, bool]:
-        """Add a job. Returns (job, created).
+               idempotency_key: str | None = None, run_at: int | None = None) -> tuple[Job, bool]:
+        """Add a job, to run now or from `run_at` on. Returns (job, created).
 
         With an idempotency key that was used before for the same kind and payload, the
         existing job is returned and created is False, so retrying a submission is safe.
-        Reusing a key for a different request raises IdempotencyConflict.
+        Reusing a key for a different request raises IdempotencyConflict. The existing job
+        keeps its own schedule: "in ten minutes" asked twice is two different times.
         """
         payload_text = _to_json(payload, "payload")
         with self._transaction() as conn:
@@ -154,7 +155,7 @@ class JobStore:
                         )
                     return existing, False
             job_id = conn.execute("SELECT coalesce(max(job_id), 0) + 1 FROM jobs").fetchone()[0]
-            job = jobs.submit(job_id, kind, payload, now, policy, idempotency_key)
+            job = jobs.submit(job_id, kind, payload, now, policy, idempotency_key, run_at)
             conn.execute(
                 "INSERT INTO jobs (job_id, kind, payload, state, attempts, max_attempts, run_after, "
                 "idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
