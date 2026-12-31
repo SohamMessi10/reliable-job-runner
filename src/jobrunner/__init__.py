@@ -16,9 +16,10 @@ from jobrunner.jobs import (
     submit,
 )
 from jobrunner.store import SCHEMA_VERSION, IdempotencyConflict, JobNotFound, JobStore, StoreError
-from jobrunner.worker import JobContext, Outcome, Permanent, Retryable, Worker
+from jobrunner.worker import Cancelled, JobContext, Outcome, Permanent, Retryable, Worker
 
 __all__ = [
+    "Cancelled",
     "JobContext",
     "Outcome",
     "Permanent",
